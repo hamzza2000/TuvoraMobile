@@ -1,5 +1,7 @@
 package com.nuvio.app.features.player
 
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 import com.nuvio.app.core.diag.LogRedaction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -30,6 +32,7 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.features.streams.normalizeStreamType
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
 import com.nuvio.app.features.autosync.AutoSyncMpvEngineController
+import com.nuvio.app.features.audiosync.createIosAudioSyncFallback
 import com.nuvio.app.features.autosync.IosAutoSyncMpvPlatform
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
@@ -284,6 +287,7 @@ private fun PlatformPlayerSurfaceInner(
                             language = trackLanguage,
                             trackId = trackId,
                         ),
+                        formatBadge = subtitleFormatBadgeForCodec(bridge.getSubtitleTrackCodec(i)),
                     )
                 }
                 Logger.d(TAG) { "getSubtitleTracks: found ${tracks.size} tracks" }
@@ -384,6 +388,10 @@ private fun PlatformPlayerSurfaceInner(
                 bridge.setSubtitleDelayMs(delayMs.coerceIn(SUBTITLE_DELAY_MIN_MS, SUBTITLE_DELAY_MAX_MS))
             }
 
+            override val supportsAssStyleCustomization = true
+
+            override val rendersAssNatively = true
+
             override fun applySubtitleStyle(style: SubtitleStyleState) {
                 subtitleStyle = style
                 bridge.applySubtitleStyle(
@@ -396,6 +404,8 @@ private fun PlatformPlayerSurfaceInner(
                     subPos = style.toMpvSubtitlePosition(),
                     stripSdh = style.stripSdh,
                     styledOverlay = style.usesStyledOverlay,
+                    customizeAss = style.appearance.customizeAss,
+                    assScale = style.assScale,
                 )
                 // UX61/F47: box, outline and side padding from the shared mapping, applied after the
                 // legacy call so background-box (alpha honoured) wins over the bridge's old choice.
@@ -417,20 +427,31 @@ private fun PlatformPlayerSurfaceInner(
     val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
     val sanitizedSourceHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
     val autoSyncCoordinator = remember(sourceUrl, sanitizedSourceHeaders, coroutineScope, autoSyncMayProbeSource) {
+        val subtitleHeaders: (String) -> Map<String, String> = { subtitleUrl ->
+            latestExternalSubtitles.value
+                .firstOrNull { it.url == subtitleUrl }
+                ?.headers
+                .orEmpty()
+        }
         AutoSyncMpvCoordinator(
             scope = coroutineScope,
             sourceUrl = sourceUrl,
             sourceHeaders = sanitizedSourceHeaders,
-            getSubtitleHeaders = { subtitleUrl ->
-                latestExternalSubtitles.value
-                    .firstOrNull { it.url == subtitleUrl }
-                    ?.headers
-                    .orEmpty()
-            },
+            getSubtitleHeaders = subtitleHeaders,
             getPreferredLanguage = { latestPlayerSettings.value.preferredSubtitleLanguage },
             platform = IosAutoSyncMpvPlatform,
             // AutoSyncSourcePolicy: an own-source / live / catch-up link is never range-probed.
             mayProbeSource = autoSyncMayProbeSource,
+            // Fork: the audio fallback reads the source itself, so it obeys the same single-use gate.
+            audioFallbackFactory = {
+                if (!autoSyncMayProbeSource) null else createIosAudioSyncFallback(
+                    scope = coroutineScope,
+                    bridge = bridge,
+                    sourceUrl = sourceUrl,
+                    sourceHeaders = sanitizedSourceHeaders,
+                    getSubtitleHeaders = subtitleHeaders,
+                )
+            },
         )
     }
     DisposableEffect(autoSyncCoordinator) {
@@ -480,6 +501,35 @@ private fun PlatformPlayerSurfaceInner(
             bridge.play()
         } else {
             bridge.pause()
+        }
+    }
+
+    // A Wi-Fi -> mobile data switch leaves libmpv's socket on the old network for good (a weak Wi-Fi keeps trickling
+    // and never times out). On a real switch, re-open the same source on the new network: a live channel rejoins the
+    // edge, anything else resumes at the playhead ([PlaybackNetworkSwitchPolicy]). Never for a single-use link.
+    val latestNetworkSwitchPlayWhenReady = rememberUpdatedState(playWhenReady)
+    DisposableEffect(bridge, sourceUrl, sourceAudioUrl, sourceHeaders, externalSubtitles, singleUseLink) {
+        var active = true
+        val networkSwitch = ApplePlaybackNetworkSwitch.coordinator.register(singleUseLink) {
+            dispatch_async(dispatch_get_main_queue()) {
+                if (!active) return@dispatch_async
+                val isLive = LivePlaybackRejoinPolicy.rejoinsLiveEdge(streamType, isCatchUpPlayback)
+                bridge.applyStreamLavfOptions(
+                    LiveLinkReconnectPolicy.mpvStreamLavfOptions(LiveLinkReconnectPolicy.modeFor(singleUseLink)),
+                )
+                bridge.loadFileWithAudio(
+                    videoUrl = sourceUrl,
+                    audioUrl = sourceAudioUrl,
+                    headersJson = encodePlaybackHeadersForBridge(sourceHeaders),
+                    subtitlesJson = encodeExternalSubtitlesForBridge(externalSubtitles),
+                    startOption = MpvStartPosition.loadOption(bridge.getPositionMs(), isLive),
+                )
+                if (latestNetworkSwitchPlayWhenReady.value) bridge.play() else bridge.pause()
+            }
+        }
+        onDispose {
+            active = false
+            networkSwitch.dispose()
         }
     }
 

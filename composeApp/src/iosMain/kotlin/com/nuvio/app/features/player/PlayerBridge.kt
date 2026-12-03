@@ -73,6 +73,7 @@ interface NuvioPlayerBridge {
     fun getSubtitleTrackLabel(at: Int): String
     fun getSubtitleTrackLang(at: Int): String
     fun isSubtitleTrackSelected(at: Int): Boolean
+    fun getSubtitleTrackCodec(at: Int): String
     fun selectAudioTrack(trackId: Int)
     fun applyAudioLanguagePreferences(languages: List<String>)
     fun selectSubtitleTrack(trackId: Int)
@@ -96,6 +97,10 @@ interface NuvioPlayerBridge {
         subPos: Int,
         stripSdh: Boolean,
         styledOverlay: Boolean,
+        // Defaults keep a caller that has no ASS/SSA style (Apple TV's TvPlayerSession before its ASS
+        // style work) on the pre-merge behaviour: ASS tracks are drawn as authored, unscaled.
+        customizeAss: Boolean = false,
+        assScale: Double = 1.0,
     )
     fun getIsLoading(): Boolean
     /** mpv has not loaded the current file yet. */

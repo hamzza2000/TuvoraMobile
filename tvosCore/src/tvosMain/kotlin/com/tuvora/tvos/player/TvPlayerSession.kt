@@ -30,6 +30,7 @@ import com.nuvio.app.features.player.ResumeLoadPolicy
 import com.nuvio.app.features.player.setMpvProperties
 import com.nuvio.app.features.player.applyStreamLavfOptions
 import com.nuvio.app.features.player.LiveLinkReconnectPolicy
+import com.nuvio.app.features.player.ApplePlaybackNetworkSwitch
 import androidx.compose.ui.graphics.toArgb
 import com.nuvio.app.features.player.SubtitleRepository
 import com.nuvio.app.features.player.addonSubtitleRequests
@@ -293,6 +294,8 @@ class TvPlayerSession(
         },
     )
     private var bridge: NuvioPlayerBridge? = null
+    /** Held while attached: re-opens the stream when the default network changes ([PlaybackNetworkSwitchPolicy]). */
+    private var networkSwitch: com.nuvio.app.features.common.lifecycle.Disposable? = null
     /** Final: once closed no engine is ever opened again (a late attach / re-embed / zap would play with no screen). */
     private var closed = false
     private var escalated = false
@@ -493,6 +496,11 @@ class TvPlayerSession(
         fetchAddonSubtitles()
         if (bridge == null) open(_state.value.lane, launch.initialPositionMs)
         party.attach(scope)
+        if (networkSwitch == null) {
+            networkSwitch = ApplePlaybackNetworkSwitch.coordinator.register(singleUseLink) {
+                scope.launch { reconnectOnCurrentNetwork() }
+            }
+        }
         if (pollJob?.isActive == true) return
         pollJob = scope.launch {
             while (isActive) {
@@ -504,6 +512,8 @@ class TvPlayerSession(
 
     fun detach() {
         vodRetry.cancel()
+        networkSwitch?.dispose()
+        networkSwitch = null
         party.detach()
         pollJob?.cancel()
         pollJob = null
@@ -598,9 +608,16 @@ class TvPlayerSession(
     fun subtitleTracks(): List<TvTrack> {
         val b = bridge ?: return emptyList()
         return (0 until b.getSubtitleTrackCount()).map { i ->
-            TvTrackLanguagePolicy.subtitleTrack(b.getSubtitleTrackId(i).toIntOrNull() ?: i, b.getSubtitleTrackLabel(i), b.getSubtitleTrackLang(i), b.isSubtitleTrackSelected(i))
+            TvTrackLanguagePolicy.subtitleTrack(
+                b.getSubtitleTrackId(i).toIntOrNull() ?: i, b.getSubtitleTrackLabel(i), b.getSubtitleTrackLang(i),
+                b.isSubtitleTrackSelected(i), b.getSubtitleTrackCodec(i),
+            )
         }
     }
+
+    /** The codec of the embedded subtitle track playing, or null (none, or the engine does not say). */
+    private fun selectedSubtitleCodec(b: NuvioPlayerBridge): String? =
+        (0 until b.getSubtitleTrackCount()).firstOrNull { b.isSubtitleTrackSelected(it) }?.let { b.getSubtitleTrackCodec(it) }
 
     fun selectAudio(trackId: Int) { bridge?.selectAudioTrack(trackId) }
 
@@ -623,6 +640,34 @@ class TvPlayerSession(
     fun setResizeMode(mode: Int) { bridge?.setResizeMode(mode) }
 
     fun setSpeed(speed: Float) { if (!party.speed(speed)) bridge?.setPlaybackSpeed(speed) }
+
+    /**
+     * The default network changed (Wi-Fi -> Ethernet or a hotspot): libmpv's socket stays on the old network, and a weak
+     * one keeps trickling without ever failing, so playback would stay slow for good. Re-open the same source on the new
+     * network — a live channel rejoins the edge (with the live watch restarted, as for a fresh tune), anything else
+     * resumes at the playhead. Never for a single-use link (the coordinator does not call it), never on the AVPlayer
+     * lane (AVFoundation does its own networking) and never while live pause plays from its buffer.
+     */
+    private fun reconnectOnCurrentNetwork() {
+        val b = bridge ?: return
+        val pauseKind = _state.value.livePause.kind
+        if (closed || _state.value.lane != PlaybackLane.Libmpv) return
+        // Time-shifted live pause plays from what it already holds; a reload would throw that away.
+        if (pauseKind == LivePauseView.Kind.Shifted || pauseKind == LivePauseView.Kind.Preparing) return
+        log.i { "default network changed: re-opening the stream on it" }
+        if (isLive) monitor = TvLiveMonitor()
+        applyLinkReconnectPolicy(b)
+        val headers = TvPlaybackHeaders.sanitize(activeSourceHeaders)
+        b.loadFileWithAudio(
+            videoUrl = activeSourceUrl,
+            audioUrl = launch.sourceAudioUrl,
+            headersJson = headers.takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) },
+            subtitlesJson = launch.externalSubtitles.takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) },
+            startOption = MpvStartPosition.loadOption(snapshot.positionMs, isLive),
+        )
+        // mpv keeps its pause flag across a loadfile: say the intent explicitly either way.
+        if (wantsToPlay) b.play() else b.pause()
+    }
 
     fun retry() {
         if (closed) return
@@ -882,7 +927,14 @@ class TvPlayerSession(
 
     // ---- Subtitle style (in-player, persisted through the shared subtitle settings) ------------
 
-    fun subtitleStyleView(): TvSubtitleStyleView = TvSubtitleStyleEditor.view(PlayerSettingsRepository.uiState.value.subtitleStyle)
+    /**
+     * The Style tab edits the style the picture uses: upstream's separate ASS/SSA style while an ASS
+     * subtitle plays on libmpv ([TvAssSubtitleStylePolicy]), the normal one otherwise.
+     */
+    fun subtitleStyleView(): TvSubtitleStyleView = TvSubtitleStyleEditor.view(activeSubtitleStyle(), assStyleActive())
+
+    /** Upstream "Customize ASS/SSA styling": shown only while the ASS style is the one being edited. */
+    fun toggleCustomizeAss() = editStyle { TvSubtitleStyleEditor.customizeAss(it) }
 
     fun subtitleSizeStep(up: Boolean) = editStyle { TvSubtitleStyleEditor.size(it, up) }
     fun subtitleOffsetStep(up: Boolean) = editStyle { TvSubtitleStyleEditor.offset(it, up) }
@@ -894,23 +946,54 @@ class TvPlayerSession(
 
     private fun editStyle(edit: (com.nuvio.app.features.player.SubtitleStyleState) -> com.nuvio.app.features.player.SubtitleStyleState): TvSubtitleStyleView {
         PlayerSettingsRepository.ensureLoaded()
-        PlayerSettingsRepository.setSubtitleStyle(edit(PlayerSettingsRepository.uiState.value.subtitleStyle))
+        val assActive = assStyleActive()
+        val edited = edit(activeSubtitleStyle(assActive))
+        // Upstream onSubtitleStyleChanged: the ASS style saves on its own (and carries the shared SDH /
+        // forced / preferred-language switches over to the normal style).
+        if (assActive) PlayerSettingsRepository.setAssSubtitleStyle(edited) else PlayerSettingsRepository.setSubtitleStyle(edited)
         bridge?.let(::applySubtitleStyle)
         return subtitleStyleView()
     }
 
+    /** Whether the picked subtitle is ASS/SSA and the engine draws ASS itself (libmpv). */
+    private fun assStyleActive(b: NuvioPlayerBridge? = bridge): Boolean {
+        val addon = _state.value.addonSubtitleId?.let { id -> SubtitleRepository.addonSubtitles.value.firstOrNull { it.id == id } }
+        return TvAssSubtitleStylePolicy.isActive(
+            rendersAssNatively = b != null && _state.value.lane == PlaybackLane.Libmpv,
+            addonSubtitle = addon,
+            selectedTrackCodec = b?.let(::selectedSubtitleCodec),
+        )
+    }
+
+    private fun activeSubtitleStyle(assActive: Boolean = assStyleActive()): com.nuvio.app.features.player.SubtitleStyleState {
+        val settings = PlayerSettingsRepository.uiState.value
+        return TvAssSubtitleStylePolicy.activeStyle(assActive, settings.subtitleStyle, settings.assSubtitleStyle)
+    }
+
+    /** Which style the engine was last given; the poll re-applies when the picked track changes format. */
+    private var appliedAssStyle: Boolean? = null
+
+    private fun reapplyStyleIfFormatChanged(b: NuvioPlayerBridge) {
+        if (appliedAssStyle != null && appliedAssStyle != assStyleActive(b)) applySubtitleStyle(b)
+    }
+
     private fun applySubtitleStyle(b: NuvioPlayerBridge) {
-        val subStyle = TvSubtitleStyle.forMpv(PlayerSettingsRepository.uiState.value.subtitleStyle)
+        val assActive = assStyleActive(b)
+        appliedAssStyle = assActive
+        val style = activeSubtitleStyle(assActive)
+        val subStyle = TvSubtitleStyle.forMpv(style)
         b.applySubtitleStyle(
             textColor = subStyle.textColor, backgroundColor = subStyle.backgroundColor, outlineColor = subStyle.outlineColor,
             outlineSize = subStyle.outlineSize, bold = subStyle.bold, fontSize = subStyle.fontSize,
             subPos = subStyle.subPos, stripSdh = subStyle.stripSdh,
             styledOverlay = false, // native TV retains mpv subtitle rendering
-
+            // Upstream ASS/SSA styling: the bridge turns these into sub-ass-override / sub-scale from the
+            // playing track's codec (SubtitleRendering.assOverride), so a text track is unaffected.
+            customizeAss = TvAssSubtitleStylePolicy.customizeAss(style, assActive),
+            assScale = TvAssSubtitleStylePolicy.assScale(style, assActive),
         )
         // UX61/F47: shared box/outline/side-padding mapping. Takes effect once the Apple TV MPV bridge
         // adopts NuvioPlayerPropertyBridge (tvosApp, lane E); until then this is a no-op.
-        val style = PlayerSettingsRepository.uiState.value.subtitleStyle
         b.setMpvProperties(
             com.nuvio.app.features.player.SubtitleStyleMpvMapping.properties(
                 backgroundColorHex = subStyle.backgroundColor,
@@ -1018,6 +1101,7 @@ class TvPlayerSession(
         if (error != null && handleFailure(lane, error)) return
         if (snapshot.isPlaying && snapshot.positionMs > 0L) TvLaneMemory.put(progressKey, lane)
         applyLanguagePreferences(b)
+        reapplyStyleIfFormatChanged(b)
         val settings = PlayerSettingsRepository.uiState.value
         val showNext = _state.value.nextEpisode != null && snapshot.durationMs > 0 &&
             com.nuvio.app.features.player.skip.PlayerNextEpisodeRules.shouldShowNextEpisodeCard(

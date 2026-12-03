@@ -26,6 +26,7 @@ import com.nuvio.app.features.p2p.P2pSettingsRepository
 import com.nuvio.app.features.p2p.P2pStreamRequest
 import com.nuvio.app.features.p2p.P2pStreamingEngine
 import com.nuvio.app.features.p2p.P2pStreamingState
+import com.nuvio.app.features.p2p.TorrentErrorRecoveryPolicy
 import com.nuvio.app.features.player.skip.NextEpisodeInfo
 import com.nuvio.app.features.player.skip.PlayerNextEpisodeRules
 import com.nuvio.app.features.player.skip.SkipIntroRepository
@@ -43,6 +44,7 @@ import com.nuvio.app.features.streams.StreamItem
 import com.nuvio.app.features.streams.hasLikelyExpiringPlaybackCredentials
 import com.nuvio.app.features.streams.runCatchingUnlessCancelled
 import com.nuvio.app.features.tracking.TrackingScrobbleAction
+import com.nuvio.app.features.usenet.UsenetPlayback
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.features.watchprogress.buildPlaybackVideoId
 import com.nuvio.app.features.watching.application.WatchingState
@@ -73,7 +75,7 @@ private data class PlayerSnapshotSignals(
  * treated as "not offline" so we never suppress work we are not sure about.
  */
 internal fun isNetworkOffline(): Boolean =
-    NetworkStatusRepository.uiState.value.isOfflineLike
+    NetworkStatusRepository.uiState.value.condition == NetworkCondition.NoInternet
 
 @Composable
 private fun rememberNetworkCondition(): NetworkCondition {
@@ -191,6 +193,7 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         activeTorrentFilename,
         activeTorrentTrackers,
         p2pSettingsUiState.p2pEnabled,
+        p2pRestartGeneration,
     ) {
         val infoHash = activeTorrentInfoHash
         if (infoHash == null) {
@@ -209,6 +212,7 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         val requestedFilename = activeTorrentFilename
         val requestedTrackers = activeTorrentTrackers
         errorMessage = null
+        torrentErrorFailed = false
         playerController = null
         playerControllerSourceUrl = null
         playbackSnapshot = PlayerPlaybackSnapshot()
@@ -242,9 +246,27 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         }
     }
 
+    // A different torrent is a new budget (the restart's own re-run keeps the same hash and file).
+    LaunchedEffect(activeTorrentInfoHash, activeTorrentFileIdx) {
+        torrentRecovery = TorrentErrorRecoveryPolicy.onUserRetry()
+    }
+
     LaunchedEffect(p2pStreamingState, activeTorrentInfoHash) {
         val state = p2pStreamingState
         if (activeTorrentInfoHash != null && state is P2pStreamingState.Error) {
+            // Read the resume point before the teardown below zeroes the snapshot.
+            val resume = sourceSwapStart()
+            if (TorrentErrorRecoveryPolicy.decide(torrentRecovery, resumePlaybackStarted) ==
+                TorrentErrorRecoveryPolicy.Decision.RESTART
+            ) {
+                // B296: a mid-stream engine error restarts the stream once at the current position
+                // with the normal loading UI; the budget is only re-armed by stable progress.
+                torrentRecovery = TorrentErrorRecoveryPolicy.afterAutomaticRestart(torrentRecovery, resume.positionMs)
+                restartTorrentStreamAt(resume)
+                return@LaunchedEffect
+            }
+            torrentRetryResume = resume
+            torrentErrorFailed = true
             p2pResolvedSourceUrl = null
             playerController = null
             playerControllerSourceUrl = null
@@ -266,13 +288,15 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
 
     BindAudioDelayEffects()
     BindAudioAmplificationEffects()
+    BindNightModeEffects()
 
     LaunchedEffect(selectedAddonSubtitleId, useCustomSubtitles, activeSourceUrl) {
         subtitleAutoSyncState = SubtitleAutoSyncUiState()
     }
 
-    LaunchedEffect(playerController, subtitleStyle) {
-        playerController?.applySubtitleStyle(subtitleStyle)
+    val activeStyle = activeSubtitleStyle
+    LaunchedEffect(playerController, activeStyle) {
+        playerController?.applySubtitleStyle(activeStyle)
     }
 
     val subtitlePreferenceKey = listOf(
@@ -468,7 +492,11 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
 
     DisposableEffect(activeSourceUrl) {
         val effectSourceUrl = activeSourceUrl
-        onDispose { ServerPlayback.stop(effectSourceUrl) }
+        onDispose {
+            ServerPlayback.stop(effectSourceUrl)
+            // Only the session that still plays this URL is closed; a newer one keeps playing.
+            UsenetPlayback.release(effectSourceUrl)
+        }
     }
 
     DisposableEffect(playbackSession.videoId, activeSourceUrl, activeSourceAudioUrl) {
@@ -678,15 +706,6 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
     LaunchedEffect(playbackSnapshot.isPlaying, parentalWarnings) {
         if (playbackSnapshot.isPlaying) {
             tryShowParentalGuide()
-        }
-    }
-
-    LaunchedEffect(playbackSnapshot.isPlaying, activeSourceUrl) {
-        if (playbackSnapshot.isPlaying) {
-            // Give the engine a moment: mpv's bitrate is a rolling estimate that reads 0
-            // at first frame, and ExoPlayer has not always resolved the audio Format yet.
-            kotlinx.coroutines.delay(2_500L)
-            tryShowStreamInfo()
         }
     }
 
@@ -1086,6 +1105,7 @@ internal fun PlayerScreenRuntime.tryRefreshExpiredLinkAfterError(message: String
             } else {
                 PlayerStreamsRepository.loadSources(
                     type = type,
+                    parentMetaId = parentMetaId,
                     videoId = currentVideoId,
                     season = season,
                     episode = episode,

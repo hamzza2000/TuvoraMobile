@@ -90,9 +90,26 @@ val tvosExcludedCommon = listOf(
     // 15th sync (2026-11-12): upstream moved the AutoSync engine to commonMain and added an mpv coordinator
     // that wraps the Compose PlayerEngineController (iPhone libmpv). Same Apple TV gap as above.
     "com/nuvio/app/features/autosync/AutoSyncMpvCoordinator.kt",
+    // 2026-12-01 sync: upstream's audio subtitle sync mpv fallback implements AutoSyncMpvAudioFallback (declared
+    // in AutoSyncMpvCoordinator.kt, excluded above) and marks AutoSyncSyncedSubtitle (Compose-side). Same Apple TV
+    // gap as AutoSync; the pure audio-sync core (features/audiosync/**) still compiles here.
+    // Checked 2026-12-01 (feat/tvos-subtitle-parity), not just inherited: besides AutoSync, the native half
+    // cannot link on tvOS today. sherpa-onnx's Package.swift (v1.13.8, pinned by iosApp) declares only
+    // .iOS/.macOS, and its onnxruntime.xcframework ships no tvOS slice (Swift Package Index tvOS builds fail
+    // with "no library for this platform"). The 73 MB speech model could only live in purgeable Caches or
+    // On-Demand Resources (tvOS: 500 KB persistent local storage, all else purgeable — Apple TV programming
+    // guide, "Local Storage for Your App Is Limited"). Unblock: a tvOS build of onnxruntime + sherpa-onnx,
+    // the AutoSync runtime ported to TvPlayerSession, and the model in Caches with re-download. No Apple TV
+    // UI offers audio sync until then.
+    "com/nuvio/app/features/audiosync/MpvSpotAudioSyncFallback.kt",
     // Back for an in-screen mode (the phone hub search): Android Back / iPhone swipe. Apple TV closes its
     // search sheet with the Menu button in SwiftUI (IptvHubScreen onExitCommand / .sheet).
     "com/nuvio/app/core/ui/ModeBackHandler.kt",
+    // 2026-12-01 sync: the audio-sync spot engine loads its Silero VAD weights through Compose resources
+    // (Res.readBytes), which have no tvOS build (tvosCore generates only string/drawable accessors). Its only
+    // caller is MpvSpotAudioSyncFallback (excluded above), so the engine and its weight loader go with it.
+    "com/nuvio/app/features/audiosync/SpotAudioSyncEngine.kt",
+    "com/nuvio/app/features/audiosync/SileroVadBundle.kt",
 )
 val tvosExcludedIos = listOf(
     // iPhone-only APIs; Apple TV supplies its own actual in tvosCore/src/tvosMain (named gaps).
@@ -103,6 +120,8 @@ val tvosExcludedIos = listOf(
     "com/nuvio/app/features/updater/**",                              // in-app APK updater
     "com/nuvio/app/core/storage/AppleDataDirectory.ios.kt",          // tvOS writes only to Caches
     "com/nuvio/app/features/autosync/AutoSyncMpvPlatform.ios.kt",    // iPhone libmpv AutoSync glue (Apple TV: AutoSync gap)
+    "com/nuvio/app/features/audiosync/IosAudioSyncFallback.kt",      // iPhone libmpv audio-sync glue (AutoSync platform + bridge)
+    "com/nuvio/app/features/audiosync/IosAudioSyncAdapters.kt",      // its spot reader/recognizers implement SpotAudioSyncEngine types (excluded); only the fallback uses them
     "com/nuvio/app/core/ui/ModeBackHandler.ios.kt",                   // iPhone swipe-back; Apple TV uses the Menu button in SwiftUI
 )
 
@@ -268,6 +287,8 @@ kotlin {
         }
         commonTest {
             kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/core/sources"))
+            // Account sync cadence (WP4): the activity/full policy and the periodic loop TvAppLifecycle drives.
+            kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/core/sync/cadence"))
             // DbGate (B302): the lane that keeps every SQLite store's SQL off Main; tvOS runs the same stores, so the same tests.
             kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/core/db"))
             kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/iptv/refresh"))
@@ -292,6 +313,8 @@ kotlin {
             kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/sportsdetail"))
             // In-app sports alerts: the show / hold / drop policy, topics and settings Apple TV's banner runs on.
             kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/radar/alerts"))
+            // MCP collection builder v1: the golden collection the MCP writes decodes and builds the same TMDB queries on Apple TV.
+            kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/collection/mcp"))
             // Tests SportsDetailLocals (Compose CompositionLocal wiring), which tvosCore excludes.
             kotlin.exclude("**/SportsDetailAccessTest.kt")
             // Tests a Compose-side helper (CalendarHomeSection.kt) that tvosCore excludes: Apple TV draws the Calendar in SwiftUI.

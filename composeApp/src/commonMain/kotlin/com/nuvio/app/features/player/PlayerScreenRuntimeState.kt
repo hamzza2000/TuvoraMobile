@@ -16,6 +16,7 @@ import com.nuvio.app.features.details.MetaScreenSettingsUiState
 import com.nuvio.app.features.details.MetaVideo
 import com.nuvio.app.features.p2p.P2pSettingsUiState
 import com.nuvio.app.features.p2p.P2pStreamingState
+import com.nuvio.app.features.p2p.TorrentRecoveryState
 import com.nuvio.app.features.player.skip.NextEpisodeInfo
 import com.nuvio.app.features.player.skip.SkipInterval
 import com.nuvio.app.features.streams.StreamsUiState
@@ -23,6 +24,7 @@ import com.nuvio.app.features.tracking.TrackingMediaReference
 import com.nuvio.app.features.watched.WatchedUiState
 import com.nuvio.app.features.watchprogress.WatchProgressUiState
 import kotlinx.coroutines.CoroutineScope
+import com.nuvio.app.features.usenet.UsenetFallbackSession
 import kotlinx.coroutines.Job
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
@@ -95,9 +97,9 @@ internal class PlayerScreenRuntime(
     var sourceStreamsState by mutableStateOf(StreamsUiState())
     var episodeStreamsRepoState by mutableStateOf(StreamsUiState())
     var metaUiState: MetaDetailsUiState = MetaDetailsUiState()
-    var addonsUiState: AddonsUiState = AddonsUiState()
-    var addonSubtitles: List<AddonSubtitle> = emptyList()
-    var isLoadingAddonSubtitles: Boolean = false
+    var addonsUiState by mutableStateOf(AddonsUiState())
+    var addonSubtitles by mutableStateOf<List<AddonSubtitle>>(emptyList())
+    var isLoadingAddonSubtitles by mutableStateOf(false)
 
     var horizontalSafePadding: Dp = 0.dp
     var metrics: PlayerLayoutMetrics = PlayerLayoutMetrics.fromWidth(0.dp)
@@ -175,6 +177,14 @@ internal class PlayerScreenRuntime(
     var errorMessage by mutableStateOf<String?>(null)
     /** The live reconnect ladder ran out: the error modal offers Retry beside Go back. */
     var liveReconnectFailed by mutableStateOf(false)
+    /** B296: automatic torrent-restart budget; see [TorrentErrorRecoveryPolicy]. */
+    var torrentRecovery by mutableStateOf(TorrentRecoveryState())
+    /** Bumped to re-run the torrent start effect (automatic restart or the viewer's Retry). */
+    var p2pRestartGeneration by mutableStateOf(0)
+    /** The terminal torrent error is showing, with Retry. */
+    var torrentErrorFailed by mutableStateOf(false)
+    /** Where Retry reopens a failed torrent stream. */
+    var torrentRetryResume by mutableStateOf<SourceSwapStart?>(null)
     /**
      * "Reconnecting… (attempt N of M)" + why, while the live reconnect ladder runs; mirrored from the surface's
      * [com.nuvio.app.core.analytics.LivePlaybackReconnector.status] on every live snapshot. Null otherwise.
@@ -250,7 +260,6 @@ internal class PlayerScreenRuntime(
     var showParentalGuide by mutableStateOf(false)
     var parentalGuideHasShown by mutableStateOf(false)
     var playbackStartedForParentalGuide by mutableStateOf(false)
-    var streamInfoHasShown by mutableStateOf(false)
     var nextEpisodeInfo by mutableStateOf<NextEpisodeInfo?>(null)
     var showNextEpisodeCard by mutableStateOf(false)
     var nextEpisodeCardDismissed by mutableStateOf(false)
@@ -279,12 +288,13 @@ internal class PlayerScreenRuntime(
     var sourceFallbackAttempts = 0
     val sourceFallbackTriedKeys = mutableSetOf<String>()
     var sourceFallbackJob: Job? = null
+    /** Automatic Usenet fallback of the release playing now, from the stream screen or a source switch. */
+    var usenetFallbackSession: UsenetFallbackSession? = null
+    var usenetFallbackJob: Job? = null
 
     var showAudioModal by mutableStateOf(false)
     var showSubtitleModal by mutableStateOf(false)
     var showVideoSettingsModal by mutableStateOf(false)
-    var showStreamInfoOverlay by mutableStateOf(false)
-    var streamInfo by mutableStateOf(PlayerStreamInfo())
     var showStreamInfo by mutableStateOf(false)
     var showPartyPanel by mutableStateOf(false)
     var showPartyChat by mutableStateOf(false)
