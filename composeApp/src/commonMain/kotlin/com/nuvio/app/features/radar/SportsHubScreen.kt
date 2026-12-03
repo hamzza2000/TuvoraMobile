@@ -305,7 +305,7 @@ fun SportsHubScreen(
 
 /** The game page's alerts chip for [fx], or null when the game is neither in a followed league nor has a followed team. */
 @Composable
-private fun gameAlertsChip(state: RadarUiState, fx: RadarFixture): com.nuvio.app.features.sportsdetail.api.GameAlertsChip? {
+internal fun gameAlertsChip(state: RadarUiState, fx: RadarFixture): com.nuvio.app.features.sportsdetail.api.GameAlertsChip? {
     val signedIn by com.nuvio.app.features.radar.alerts.SportsAlerts.signedIn.collectAsStateWithLifecycle()
     if (fx.startEpochMs == null) return null
     return com.nuvio.app.features.radar.alerts.SportsAlerts.gameChip(state, radarFixtureKey(fx), fx.leagueId, fx.homeId, fx.awayId, signedIn)
@@ -1941,13 +1941,22 @@ private fun ChannelMatchRow(
         )
         Spacer(Modifier.width(NuvioTokens.Space.s12))
         Column(Modifier.weight(1f)) {
-            Text(
-                match.channel.name,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    match.channel.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                // F61: which of these channels is the sharp, smooth one — learned when it last played.
+                com.nuvio.app.features.livetv.StreamQualityBadge(
+                    contentId = match.channel.contentId,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = NuvioTokens.Space.s6),
+                )
+            }
             val programme = match.programme
             Text(
                 when {

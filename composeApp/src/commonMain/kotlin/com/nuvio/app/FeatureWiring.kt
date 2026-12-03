@@ -82,12 +82,22 @@ fun registerFeatureContributions() {
     IptvHubContentAccess.register(XtreamHubContent)
     SetupCodeEntryAccess.register(SetupCodeEntryImpl)
     SportsHubContentAccess.register(RadarHubContent)
+    // The live player's Game control (S1b): which Sports game the channel is showing, and its page over the player.
+    com.nuvio.app.core.contracts.LiveGamePanelAccess.register(com.nuvio.app.features.radar.RadarLiveGamePanel)
     LiveTvContentAccess.register(LiveTvContentImpl)
     com.nuvio.app.core.contracts.RecordingsContentAccess.register(com.nuvio.app.features.recordings.api.RecordingsContentImpl)
     // In-app announcements card on Home (lazy: the repository touches storage on first refresh).
     HomeAnnouncementsSectionAccess.register(AnnouncementsFeature.homeSection())
     // Recordings: the platform builds its repository once and publishes it (receivers and the service read it there).
     installPlatformRecordings()
+    // Recording rules (series, repeating, keyword) are evaluated when the stored guide changes — an event, never a timer.
+    // Process-lifetime: the Disposable is never disposed while the app runs. Only where this build can record at all.
+    RecordingsAccess.current()?.let { port ->
+        val caps = port.capabilities
+        if (caps.canRecordLive || caps.canSaveCatchUp) {
+            com.nuvio.app.features.recordings.api.RecordingRules.install(port, com.nuvio.app.features.livetv.LiveTvRecordingRuleGuide)
+        }
+    }
     // Calendar + reminders: the Home section (reminders card, opt-in Coming up row), the bell on details, the page.
     HomeCalendarSectionAccess.register(CalendarUiSlots.homeSection())
     DetailsCalendarBellAccess.register(CalendarUiSlots.detailsBell())

@@ -60,6 +60,9 @@ struct TvPlayerScreen: View {
     @StateObject private var party = PartyModel()
     @State private var partyLine: String?
     @State private var partyMessage: String?
+    /// S1b: the Sports game this live channel is confidently showing (TvNowShowingGame), and its page when opened.
+    @State private var nowShowing: RadarFixture?
+    @State private var gamePanel: PlayerGameTarget?
 
     /// The Skip button is up: a segment is playing and it hasn't auto-hidden (or the controls are showing).
     private var skipVisible: Bool {
@@ -152,7 +155,8 @@ struct TvPlayerScreen: View {
                              skipFlash: skipFlash,
                              onShowPanel: { panel = $0 }, onShowOverlay: { overlay = $0 }, onActivity: bumpControls,
                              partyAvailable: party.view.available || party.view.inParty,
-                             onSeekBarFocus: { seekBarFocused = $0 })
+                             onSeekBarFocus: { seekBarFocused = $0 },
+                             onOpenGame: nowShowing.map { fixture in { gamePanel = PlayerGameTarget(fixture: fixture) } })
                     // Nothing under a dialog or panel may take focus from it.
                     .disabled(panel != nil || overlay != nil)
                 if state.showNextEpisode, let next = state.nextEpisode, panel == nil, let meta = session.seriesMeta {
@@ -325,7 +329,20 @@ struct TvPlayerScreen: View {
         .animation(NuvioTokens.Motion.fast, value: skipVisible)
         .onChange(of: state?.playIntent) { _, _ in syncKeepAwake() }
         .onChange(of: state?.isEnded) { _, _ in syncKeepAwake() }
-        .onChange(of: state?.errorMessage) { _, _ in syncKeepAwake() }
+        .onChange(of: state?.errorMessage) { _, message in
+            syncKeepAwake()
+            // F2: a live channel's terminal error (its own retries and reconnects spent) switches to the next copy of
+            // the channel on another source instead of leaving the error up (TvSourceFailover, shared policy).
+            guard message != nil, isLive else { return }
+            let from = session
+            Task {
+                if let next = try? await TvSourceFailover.shared.nextAfterFailure(failed: from) {
+                    playback.continuePlaying(next, from: from, zapper: playback.zapper)
+                }
+            }
+        }
+        // F2: every live session on screen tells the failover which channel the viewer is watching.
+        .task(id: ObjectIdentifier(session)) { TvSourceFailover.shared.onPlaying(session: session) }
         .onChange(of: scenePhase) { _, phase in
             appInBackground = phase == .background
             syncKeepAwake()
@@ -346,6 +363,20 @@ struct TvPlayerScreen: View {
             if visible { DispatchQueue.main.async { startOverFocused = true } }
         }
         .task { await party.observe() }
+        // S1b: ask which game this channel shows when the channel opens (a zap swaps the session) and whenever the viewer
+        // brings the controls up — an event, never a timer; the answer reads the cached guide and Sports slate.
+        .task(id: ObjectIdentifier(session)) { await refreshNowShowing() }
+        .onChange(of: controlsVisible) { _, visible in if visible { Task { await refreshNowShowing() } } }
+        .fullScreenCover(item: $gamePanel) { target in
+            GameDetailScreen(fixture: target.fixture, onPlay: { next in
+                gamePanel = nil
+                playback.play(next, zapper: playback.zapper)
+            }, onNoData: {
+                gamePanel = nil
+                playback.notify(L("No game details for this match yet."))
+            })
+            .environment(\.nuvio, colors).environmentObject(playback)
+        }
         // The party's news, briefly on the player's party line (the shell's toast is under the player).
         .task {
             for await text in TvParty.shared.messages {
@@ -366,6 +397,11 @@ struct TvPlayerScreen: View {
         }
     }
 
+    private func refreshNowShowing() async {
+        let found = try? await TvNowShowingGame.shared.fixture(session: session)
+        if !session.isClosed { nowShowing = found ?? nil }
+    }
+
     /// Live zapping: the next/previous channel of the list the viewer started from.
     private func zap(_ offset: Int) {
         guard let zapper = playback.zapper else { return }
@@ -380,7 +416,7 @@ struct TvPlayerScreen: View {
     /// The screen as TvPlayerRemotePolicy sees it.
     private var remoteContext: TvPlayerRemoteContext {
         TvPlayerRemoteContext(
-            controlsVisible: controlsVisible || scrubMs != nil, panelOpen: panel != nil, overlayOpen: overlay != nil,
+            controlsVisible: controlsVisible || scrubMs != nil, panelOpen: panel != nil, overlayOpen: overlay != nil || gamePanel != nil,
             isLive: isLive, isPlaying: state?.isPlaying ?? false, hasError: state?.errorMessage != nil,
             scrubbing: scrubMs != nil, canZap: playback.zapper != nil, actionButtonUp: skipVisible || startOverVisible,
             livePauseAvailable: state.map { $0.livePause.kind != .unavailable } ?? false,
@@ -416,7 +452,7 @@ struct TvPlayerScreen: View {
         case .liveStepForward: liveStep(LivePauseScrub.shared.STEP_MS)
         case .openTracks: withAnimation(NuvioTokens.Motion.overlay) { panel = .subtitles }
         case .closePanel: withAnimation { panel = nil }; bumpControls()
-        case .closeOverlay: withAnimation { overlay = nil }; bumpControls()
+        case .closeOverlay: withAnimation { overlay = nil; gamePanel = nil }; bumpControls()
         case .leave:
             // B112: leaving always closes the session (engine destroyed) before the screen goes.
             session.close()
@@ -563,6 +599,8 @@ private struct PlayerChrome: View {
     let onActivity: () -> Void
     var partyAvailable = false
     var onSeekBarFocus: (Bool) -> Void = { _ in }
+    /// S1b: opens the game page for the game this channel is showing; nil = no confident game, no button.
+    var onOpenGame: (() -> Void)? = nil
     /// Telemetry v2 "Send report": the shared Kotlin port does the work; this view renders its outcome.
     @StateObject private var flow = ReportFlow()
     @FocusState private var retryFocused: Bool
@@ -677,6 +715,11 @@ private struct PlayerChrome: View {
             if let subtitle = session.subtitle {
                 Text(ui: subtitle).font(NuvioType.titleMedium).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
             }
+            // F2: after an automatic switch, which playlist's copy is on screen.
+            if state.isLive, let backup = TvSourceFailover.shared.backupPlaylist(session: session) {
+                Text(L("Backup") + " · " + backup).font(NuvioType.labelLarge).foregroundStyle(colors.focusRing).lineLimit(1)
+                    .accessibilityIdentifier("player.backupSource")
+            }
             if state.isLive {
                 // A channel that failed is not live: the error card owns the screen, so no LIVE badge beside it.
                 if state.errorMessage == nil {
@@ -699,13 +742,17 @@ private struct PlayerChrome: View {
             }
             HStack(spacing: dp(4)) {
                 PlayerButton(icon: state.isPlaying ? "ic_player_pause" : "ic_player_play") { session.togglePlayPause(); onActivity() }
+                if let onOpenGame {
+                    PlayerTextButton(title: L("Game")) { onOpenGame() }.accessibilityIdentifier("player.game")
+                }
                 Spacer()
                 if session.seriesMeta != nil { PlayerButton(icon: "ic_player_episodes") { onShowPanel(.episodes) } }
                 if !state.isLive { PlayerButton(icon: "ic_player_source") { onShowPanel(.sources) } }
                 PlayerButton(icon: "ic_player_subtitles") { onShowPanel(.subtitles) }
                 PlayerButton(icon: "ic_player_audio_filled") { onShowPanel(.audio) }
                 PlayerButton(icon: "ic_player_aspect_ratio") { onShowPanel(.aspect) }
-                if !state.isLive { PlayerButton(icon: "md_speed") { onShowOverlay(.speed) } }
+                // F58: speed for VOD, catch-up and a paused/rewound channel; never at the live edge (LivePlaybackSpeedPolicy).
+                if state.speedAvailable { PlayerButton(icon: "md_speed") { onShowOverlay(.speed) } }
                 if partyAvailable && session.canWatchTogether {
                     PlayerButton(icon: "md_people") { onShowPanel(.party) }.accessibilityIdentifier("player.party")
                 }
@@ -926,6 +973,33 @@ private struct SeekBar: View {
 }
 
 /// 48dp circle, 28dp custom icon (res/raw/ic_player_*); focused = white fill + black icon.
+/// The live player's Game control (S1b): a labelled pill — "Game" says what it does where an icon would not.
+private struct PlayerTextButton: View {
+    let title: String
+    let action: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(NuvioType.titleMediumSemi)
+                .foregroundStyle(focused ? Color.black : Color.white)
+                .padding(.horizontal, dp(18)).frame(height: dp(48))
+                .background(Capsule().fill(focused ? Color.white : Color.clear))
+                .navigationGlass(in: Capsule())
+                .scaleEffect(focused ? 1.08 : 1)
+                .animation(NuvioTokens.Motion.fast, value: focused)
+        }
+        .buttonStyle(PlainNoChromeButtonStyle())
+        .focused($focused)
+    }
+}
+
+/// The game page opened from the player (Identifiable for the cover).
+private struct PlayerGameTarget: Identifiable {
+    let id = UUID()
+    let fixture: RadarFixture
+}
+
 private struct PlayerButton: View {
     let icon: String
     let action: () -> Void
@@ -1488,6 +1562,8 @@ private struct AudioDelayRow: View {
     @Environment(\.nuvio) private var colors
     @State private var delay: Int32 = 0
     @State private var supported = true
+    /** F4a: a live channel (or its replay) keeps its own offset; say so, so the viewer knows it sticks. */
+    @State private var perChannel = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: dp(4)) {
@@ -1502,7 +1578,8 @@ private struct AudioDelayRow: View {
                         .disabled(!TvAudioDelay.shared.canStep(currentMs: delay, up: true))
                 }
             }
-            Text(supported ? TvAudioDelay.shared.rangeLabel() : "Audio delay isn't available with the AVPlayer engine. Choose libmpv in Settings → Playback to use it.")
+            Text(supported ? (perChannel ? "\(TvAudioDelay.shared.rangeLabel()) · Saved for this channel" : TvAudioDelay.shared.rangeLabel())
+                           : "Audio delay isn't available with the AVPlayer engine. Choose libmpv in Settings → Playback to use it.")
                 .font(NuvioType.bodySmall).foregroundStyle(colors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1512,6 +1589,7 @@ private struct AudioDelayRow: View {
             for await next in session.state {
                 delay = next.audioDelayMs
                 supported = next.audioDelaySupported
+                perChannel = session.audioDelayIsPerChannel
             }
         }
     }
