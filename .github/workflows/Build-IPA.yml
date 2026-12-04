@@ -29,9 +29,9 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       GRADLE_OPTS: -Dfile.encoding=UTF-8
       IOS_CONFIGURATION: ${{ inputs.configuration }}
-      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
-      NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
-      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
+      KOTLIN_DAEMON_JVMARGS: -Xmx8192M
+      NUVIO_GRADLE_JVMARGS: -Xmx16384M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=2048M -XX:+UseG1GC -XX:G1PeriodicGCInterval=300000 -XX:-G1PeriodicGCInvokesConcurrent
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx16384M
       NUVIO_SKIP_POSTHOG_DSYM_UPLOAD: "1"
       RELEASE_PROPERTIES_BASE64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
 
@@ -39,8 +39,8 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v6
 
-      # In this repository MPVKit is currently a text file containing a
-      # developer's local path, not a Git submodule checkout.
+      # MPVKit is currently a text file containing a developer's local path,
+      # rather than a checked-out submodule directory.
       - name: Check out MPVKit
         run: |
           set -euo pipefail
