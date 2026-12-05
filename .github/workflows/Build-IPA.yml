@@ -22,8 +22,10 @@ concurrency:
 jobs:
   build:
     name: Build unsigned full ${{ inputs.configuration }} IPA
-    runs-on: macos-26
-    timeout-minutes: ${{ inputs.configuration == 'Release' && 300 || 60 }}
+    # Requires a GitHub larger runner configured and available to this repository.
+    # macos-26-large is the macOS larger-runner label with 30 GB RAM.
+    runs-on: macos-26-large
+    timeout-minutes: 360
 
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -39,8 +41,8 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v6
 
-      # MPVKit is currently a text file containing a developer's local path,
-      # rather than a checked-out submodule directory.
+      # In this repository MPVKit is currently a text file containing a
+      # developer's local path, not a checked-out Git submodule directory.
       - name: Check out MPVKit
         run: |
           set -euo pipefail
@@ -48,6 +50,27 @@ jobs:
           git clone --depth 1 --branch tuvora-rebase-04579bd \
             https://github.com/paradox-kush/MPVKit.git MPVKit
           test -f MPVKit/Package.swift
+
+      - name: Verify runner memory and Apple toolchain
+        run: |
+          set -euo pipefail
+
+          memory_bytes="$(sysctl -n hw.memsize)"
+          memory_gib="$((memory_bytes / 1024 / 1024 / 1024))"
+          echo "Runner RAM: ${memory_gib} GiB"
+          if (( memory_bytes < 24 * 1024 * 1024 * 1024 )); then
+            echo "This Release build requires a high-memory macOS runner; detected ${memory_gib} GiB." >&2
+            exit 1
+          fi
+
+          test -d "${DEVELOPER_DIR}" || {
+            echo "Xcode not found at ${DEVELOPER_DIR}" >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          }
+
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Set up Java
         uses: actions/setup-java@v5
@@ -65,11 +88,6 @@ jobs:
           key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: |
             konan-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Verify Apple toolchain
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Configure runtime properties
         if: env.RELEASE_PROPERTIES_BASE64 != ''
@@ -164,29 +182,39 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Fix Tuvora app path in packaging script
+      # The checked-in packaging script uses Nuvio.app, but this Xcode
+      # project produces Tuvora.app. Update both the build lookup and IPA payload.
+      - name: Fix app name in IPA packaging script
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
           path = Path("scripts/build-ios-ipa.sh")
           contents = path.read_text()
-          old = 'app_path="${derived_data}/Build/Products/${configuration}-iphoneos/Nuvio.app"'
-          new = 'app_path="${derived_data}/Build/Products/${configuration}-iphoneos/Tuvora.app"'
 
-          if old in contents:
-              path.write_text(contents.replace(old, new))
-              print("Updated packaging path to Tuvora.app")
-          elif new in contents:
-              print("Packaging path already points to Tuvora.app")
-          else:
-              raise SystemExit(
-                  "Could not find the expected app_path in scripts/build-ios-ipa.sh"
-              )
+          replacements = {
+              'app_path="${derived_data}/Build/Products/${configuration}-iphoneos/Nuvio.app"':
+                  'app_path="${derived_data}/Build/Products/${configuration}-iphoneos/Tuvora.app"',
+              'ditto "${app_path}" "${package_root}/Payload/Nuvio.app"':
+                  'ditto "${app_path}" "${package_root}/Payload/Tuvora.app"',
+          }
+
+          for old, new in replacements.items():
+              if old in contents:
+                  contents = contents.replace(old, new)
+              elif new not in contents:
+                  raise SystemExit(f"Could not find expected packaging line: {old}")
+
+          path.write_text(contents)
+          print("IPA packaging uses Tuvora.app")
           PY
 
       - name: Build unsigned full ${{ inputs.configuration }} IPA
+        shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p build
+
           (
             while sleep 60; do
               echo "::group::Build resources $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -198,10 +226,21 @@ jobs:
           ) &
           monitor_pid=$!
           trap 'kill "${monitor_pid}" 2>/dev/null || true' EXIT
-          ./scripts/build-ios-ipa.sh
+
+          ./scripts/build-ios-ipa.sh 2>&1 | tee build/ios-ipa-build.log
+
+      - name: Upload iOS build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-ipa-build-log-${{ github.sha }}
+          path: build/ios-ipa-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Summarize IPA
         run: |
+          set -euo pipefail
           configuration_slug="$(printf '%s' "${IOS_CONFIGURATION}" | tr '[:upper:]' '[:lower:]')"
           ipa_path="$(find build/ios-ipa -maxdepth 1 -type f \
             -name "*-full-${configuration_slug}.ipa" -print -quit)"
