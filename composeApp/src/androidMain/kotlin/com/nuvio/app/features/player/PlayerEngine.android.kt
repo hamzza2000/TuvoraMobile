@@ -2954,13 +2954,16 @@ private class NuvioLibmpvView(
         // only carrier, in module "ffmpeg", which stays silent otherwise (MpvLogLevelPolicy). Ask for it for this open.
         if (isLiveStream) mpv.setPropertyString("msg-level", MpvLogLevelPolicy.specFor(liveOpen = true))
         fileLoaded = false
-        if (startOption != null) {
-            mpv.command("loadfile", sourceUrl.toMpvSource(), "replace", "-1", startOption)
+        // A split source's audio rides the load (MpvExternalAudio): an `audio-add` here is refused by mpv
+        // while this loadfile is pending, which left trailers silent.
+        val loadOptions = MpvExternalAudio.loadOptions(
+            startOption,
+            MpvExternalAudio.loadOption(currentSourceAudioUrl?.takeIf { it.isNotBlank() }?.toMpvSource()),
+        )
+        if (loadOptions != null) {
+            mpv.command("loadfile", sourceUrl.toMpvSource(), "replace", "-1", loadOptions)
         } else {
             mpv.command("loadfile", sourceUrl.toMpvSource(), "replace")
-        }
-        currentSourceAudioUrl?.takeIf { it.isNotBlank() }?.let { sourceAudioUrl ->
-            mpv.command("audio-add", sourceAudioUrl.toMpvSource(), "auto")
         }
         currentExternalSubtitles.forEachIndexed { index, subtitle ->
             val flag = if (index == 0) "auto" else "cached"
@@ -3038,6 +3041,8 @@ private class NuvioLibmpvView(
         ctl { mpv.command("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute") }
     }
 
+    // Triaged (failure-as-empty rule): an unreadable chapter list only hides the chapter markers;
+    // no screen draws it as "nothing here", so the empty fallback is intended.
     suspend fun readChapters(): List<PlayerChapter> {
         if (released.get()) return emptyList()
         val result = CompletableDeferred<List<PlayerChapter>>()
@@ -3268,6 +3273,7 @@ private class NuvioLibmpvView(
             // (never mpv.* on main).
             override suspend fun getMediaInfo(): PlayerMediaInfo {
                 val base = readStreamInfo().toMediaInfo()
+                // Triaged: an unreadable HDR flag only drops the badge — empty is the intended fallback.
                 val hdr = runCatching {
                     val dolbyVision = obsTrackList?.asArray()?.toList().orEmpty().any {
                         it.nodeString("type") == "video" && it.nodeBoolean("selected") == true &&
@@ -3766,6 +3772,7 @@ private fun MPVNode.nodeDouble(key: String): Double? =
     runCatching { this[key]?.asDouble() }.getOrNull()
 
 /** `demuxer-cache-state.seekable-ranges` as plain ranges (seconds), so no MPVNode outlives the event callback. */
+// Triaged: an unparsable cache state means no seekable window yet; empty is the intended fallback.
 private fun MPVNode.seekableRanges(): List<MpvLiveCache.Range> = runCatching {
     this["seekable-ranges"]?.asArray()?.toList().orEmpty().mapNotNull { node ->
         val start = node.nodeDouble("start")
