@@ -2,6 +2,7 @@ package com.nuvio.app
 
 import com.nuvio.app.navigation.LiveTvRoute
 import com.nuvio.app.navigation.CalendarRoute
+import com.nuvio.app.navigation.EpisodeScheduleRoute
 import com.nuvio.app.navigation.IptvHubRequest
 import com.nuvio.app.navigation.SettingsPageRequest
 import com.nuvio.app.features.home.PosterShape
@@ -66,6 +67,7 @@ import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
 import com.nuvio.app.core.ui.LocalPosterClickAnchor
 import com.nuvio.app.core.ui.LocalVerticalBarPadding
+import com.nuvio.app.core.ui.PosterCardStyleRepository
 import com.nuvio.app.core.ui.collectMappedAsState
 import com.nuvio.app.features.usenet.UsenetRepository
 import com.nuvio.app.navigation.PosterNavigationState
@@ -85,6 +87,7 @@ import com.nuvio.app.core.deeplink.SetupLinkRoutePolicy
 import com.nuvio.app.core.format.formatReleaseDateForDisplay
 import com.nuvio.app.core.network.NetworkCondition
 import com.nuvio.app.core.network.NetworkStatusRepository
+import com.nuvio.app.core.poster.playbackBackground
 import com.nuvio.app.core.sync.AppForegroundMonitor
 import com.nuvio.app.core.sync.AppVisibility
 import com.nuvio.app.core.sync.ProfileSettingsSync
@@ -137,6 +140,8 @@ import com.nuvio.app.features.home.buildHomeCatalogDefinitions
 import com.nuvio.app.features.home.opensDetails
 import com.nuvio.app.features.home.components.shouldBlurContinueWatchingArtwork
 import com.nuvio.app.features.library.LibraryItem
+import com.nuvio.app.features.library.LibraryMembershipLookup
+import com.nuvio.app.features.library.LocalLibraryMembershipLookup
 import com.nuvio.app.features.library.LibraryRepository
 import com.nuvio.app.features.library.LibrarySection
 import com.nuvio.app.features.library.rememberLibrarySectionTitleResolver
@@ -151,6 +156,7 @@ import com.nuvio.app.features.library.toLibraryItem
 import com.nuvio.app.features.library.toMetaPreview
 import com.nuvio.app.features.membership.MemberAccessRepository
 import com.nuvio.app.features.notifications.EpisodeReleaseNotificationsRepository
+import com.nuvio.app.features.notifications.DayTwoNudge
 import com.nuvio.app.features.settings.SettingsPage
 import com.nuvio.app.features.p2p.P2pSettingsRepository
 import com.nuvio.app.features.usenet.UsenetPlayback
@@ -213,7 +219,7 @@ import com.nuvio.app.features.watchprogress.WatchProgressClock
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.features.watchprogress.WatchProgressSourceCoordinator
 import com.nuvio.app.features.watchprogress.continueWatchingItemKey
-import com.nuvio.app.features.watchprogress.nextUpDismissKey
+import com.nuvio.app.features.watchprogress.continueWatchingRemovalPlan
 import com.nuvio.app.features.watchprogress.toContinueWatchingItem
 import com.nuvio.app.navigation.*
 import dev.chrisbanes.haze.hazeSource
@@ -361,6 +367,14 @@ internal fun MainAppContent(
             LibraryRepository.ensureLoaded()
             LibraryRepository.uiState
         }.collectMappedAsState { it.sourceMode }
+        val libraryUiStateForBadge by LibraryRepository.uiState.collectAsStateWithLifecycle()
+        val showLibraryBadge by remember {
+            PosterCardStyleRepository.ensureLoaded()
+            PosterCardStyleRepository.uiState
+        }.collectMappedAsState { it.showLibraryBadge }
+        val libraryMembershipLookup = remember(libraryUiStateForBadge, showLibraryBadge) {
+            if (showLibraryBadge) LibraryRepository.membershipLookup() else LibraryMembershipLookup.NONE
+        }
         val authState by AuthRepository.state.collectAsStateWithLifecycle()
         val openPosterActions: (PosterActionTarget) -> Unit = { target ->
             hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -431,6 +445,7 @@ internal fun MainAppContent(
     val debridSettingsTitle = stringResource(Res.string.compose_settings_page_debrid)
     val notificationsSettingsTitle = stringResource(Res.string.compose_settings_page_notifications)
     val downloadsTitle = stringResource(Res.string.compose_settings_root_downloads_title)
+    val calendarTitle = stringResource(Res.string.calendar_title)
     val recordingsTitle = stringResource(Res.string.recordings_title)
     val addonsSettingsTitle = stringResource(Res.string.compose_settings_page_addons)
     val pluginsSettingsTitle = stringResource(Res.string.compose_settings_page_plugins)
@@ -796,8 +811,9 @@ internal fun MainAppContent(
                     AppVisibility.Foreground -> {
                         UsenetRepository.onAppForegrounded()
                         NetworkStatusRepository.requestForegroundRefresh()
-                        // DeviceSessionRegistration (register_current_device RPC) does not exist on
-                        // the self-hosted backend — the fork reports devices via SyncDeviceReporter.
+                        // Upstream's DeviceSessionRegistration (register_current_device) is omitted on
+                        // purpose: the fork's SyncDeviceReporter (report_device) is the single device
+                        // writer, and our backend's register_current_device only forwards to it.
                         MemberAccessRepository.refreshIfStale()
                         if (syncProfileId != null) {
                             SyncManager.startPeriodicNuvioSyncPull(syncProfileId)
@@ -1126,6 +1142,24 @@ internal fun MainAppContent(
                         navController.navigate(PartyRoute(code = deepLink.code, title = watchPartyTitle)) {
                             launchSingleTop = true
                         }
+                        AppDeepLinkRepository.markConsumed(deepLink)
+                    }
+
+                    is AppDeepLink.LiveChannel -> {
+                        // The day-2 notification (DR-57): back to the tabs, then play the channel it named.
+                        appGateController?.appReady?.first { it }
+                        if (deepLink.fromDayTwo) DayTwoNudge.onNotificationOpened()
+                        var guard = navController.routes.size
+                        while (navController.currentRoute !is TabsRoute && guard-- > 0) {
+                            if (!navController.popBackStack()) break
+                        }
+                        val info = com.nuvio.app.core.contracts.LivePlaybackAccess.current().channelInfoFor(deepLink.contentId)
+                        playLiveXtreamChannel(
+                            contentId = deepLink.contentId,
+                            name = info?.name ?: com.nuvio.app.core.contracts.GENERIC_LIVE_CHANNEL_NAME,
+                            logo = info?.logo,
+                            url = info?.streamUrl,
+                        )
                         AppDeepLinkRepository.markConsumed(deepLink)
                     }
 
@@ -1636,7 +1670,7 @@ internal fun MainAppContent(
                     title = item.title,
                     logo = item.logo,
                     poster = item.poster,
-                    background = item.background,
+                    background = item.playbackBackground(),
                     seasonNumber = item.seasonNumber,
                     episodeNumber = item.episodeNumber,
                     episodeTitle = item.episodeTitle,
@@ -1677,17 +1711,9 @@ internal fun MainAppContent(
 
         val onContinueWatchingRemove: (ContinueWatchingItem) -> Unit = { item ->
             continueWatchingDisintegrationRequests.arm(continueWatchingItemKey(item))
-            if (item.isNextUp) {
-                ContinueWatchingPreferencesRepository.addDismissedNextUpKey(
-                    nextUpDismissKey(
-                        item.parentMetaId,
-                        item.nextUpSeedSeasonNumber,
-                        item.nextUpSeedEpisodeNumber,
-                    ),
-                )
-            } else {
-                WatchProgressRepository.removeProgress(contentId = item.parentMetaId)
-            }
+            val plan = continueWatchingRemovalPlan(item)
+            plan.dismissNextUpKey?.let(ContinueWatchingPreferencesRepository::addDismissedNextUpKey)
+            plan.removeProgressForContentId?.let { WatchProgressRepository.removeProgress(contentId = it) }
         }
 
         val onContinueWatchingMarkWatched: (ContinueWatchingItem) -> Unit = { item ->
@@ -1731,6 +1757,7 @@ internal fun MainAppContent(
                     LocalUseNativeNavigation provides useNativeNavigation,
                     LocalNativeNavigationBarHidden provides (currentRoute?.hidesNavigationBar == true),
                     LocalVerticalBarPadding provides if (drawsUnderVerticalBar) verticalBarPadding else PaddingValues(),
+                    LocalLibraryMembershipLookup provides libraryMembershipLookup,
                 ) {
                 NavDisplay(
                     backStack = navBackStack,
@@ -2200,6 +2227,17 @@ internal fun MainAppContent(
                             activateTab(AppScreenTab.Sports)
                         },
                         modifier = Modifier.fillMaxSize(),
+                        onOpenEpisodeSchedule = { navController.navigate(EpisodeScheduleRoute(calendarTitle)) },
+                    )
+                }
+                // Upstream's episode calendar (month, agenda, wide), opened from the fork Calendar page.
+                entry<EpisodeScheduleRoute> { route ->
+                    val onBack = rememberGuardedPopBackStack(navController, route)
+                    com.nuvio.app.features.calendar.CalendarScreen(
+                        onBack = onBack,
+                        onOpenSeries = { entry ->
+                            navController.navigate(DetailRoute(type = entry.contentType, id = entry.contentId, title = entry.name))
+                        },
                     )
                 }
                 entry<DownloadShowRoute> { route ->
@@ -2320,6 +2358,7 @@ internal fun MainAppContent(
                                 if (char.isLowerCase()) char.titlecase() else char.toString()
                             },
                         isWatched = isWatched,
+                        isInLibrary = libraryMembershipLookup.contains(preview.id, preview.type),
                         anchor = selectedPosterAnchor,
                         actions = listOf(
                             PosterZoomOverlayAction(
@@ -2676,6 +2715,15 @@ internal fun MainAppContent(
                     .align(Alignment.BottomCenter)
                     .zIndex(15f),
             )
+
+            // Fork (DR-57): "Want a heads-up tomorrow?", once, after a new install's first Live TV watch. Only over the tabs.
+            if (navController.currentRoute is TabsRoute) {
+                com.nuvio.app.features.notifications.DayTwoPrompt(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .zIndex(16f),
+                )
+            }
 
             // Fork: in-app sports alerts. A sibling of the nav host, so the banner also shows over the player.
             com.nuvio.app.core.contracts.SportsAlertsHostAccess.current()?.Render(

@@ -49,6 +49,16 @@ val tvosExcludedCommon = listOf(
     "com/nuvio/app/features/livetv/pause/LivePauseBinding.kt",
     // Calendar: the Compose slots and their string helpers; Apple TV draws the Calendar in SwiftUI (TvCalendar facade).
     "com/nuvio/app/features/calendar/api/CalendarUiSlots.kt", "com/nuvio/app/features/calendar/internal/CalendarUiText.kt",
+    // Upstream's episode-calendar page: its @Composable date-label helper (the page's other files import Compose UI and
+    // drop out through uiFiles). Apple TV would draw these views in SwiftUI over CalendarRepository.uiState.
+    "com/nuvio/app/features/calendar/CalendarDateText.kt",
+    // Signed-in devices: the api factory names the Compose settings section (dropped by uiFiles). Apple TV draws the
+    // list in SwiftUI over TvSignedInDevices, which uses the shared controller and policy directly.
+    "com/nuvio/app/features/devices/api/SignedInDevicesFeature.kt",
+    // Tracker sign-in sync: the Compose settings row and its factory (runtime-only imports, so uiFiles keeps them).
+    // Apple TV keeps sign-ins through the shared coordinator and has its own SwiftUI phone sign-in.
+    "com/nuvio/app/features/trackersync/api/TrackerSignInSettingsUi.kt",
+    "com/nuvio/app/features/trackersync/internal/TrackerSignInSettingsRow.kt",
     // Game screen: the Compose locals (Apple TV draws its own game screen in SwiftUI over the shared core).
     "com/nuvio/app/features/sportsdetail/api/SportsDetailLocals.kt",
     // Ask on phone and tablet: the factory names the Compose sheet host. Apple TV draws Ask in SwiftUI; the shared
@@ -339,6 +349,11 @@ kotlin {
             // Ask (assistant): the shared connection, chat controller, wire, parser and TV-pairing logic Apple TV
             // runs on, incl. the pairing golden-vector fixture (PairingCryptoConformance, called by a platform test).
             kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/assistant"))
+            // Signed-in devices: the policy and controller behind Apple TV's Settings › Account › Signed-in devices.
+            kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/devices"))
+            // Tracker sign-ins kept in the account + "Sign in from your phone": the policy, wire, coordinator and phone
+            // login Apple TV runs on.
+            kotlin.srcDir(composeAppSrc.resolve("commonTest/kotlin/com/nuvio/app/features/trackersync"))
             // Tests SportsDetailLocals (Compose CompositionLocal wiring), which tvosCore excludes.
             kotlin.exclude("**/SportsDetailAccessTest.kt")
             // Tests a Compose-side helper (CalendarHomeSection.kt) that tvosCore excludes: Apple TV draws the Calendar in SwiftUI.

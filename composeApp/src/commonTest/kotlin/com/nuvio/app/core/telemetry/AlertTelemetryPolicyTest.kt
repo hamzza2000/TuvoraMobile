@@ -17,6 +17,7 @@ class AlertTelemetryPolicyTest {
             "alert_setting_changed" to mapOf<String, Any>("setting" to "all_paused", "value" to "on"),
             "alert_permission_result" to mapOf("result" to "denied", "entry" to "chip"),
             "alert_aftermath" to mapOf("delivered" to 2, "acted" to 1, "backoff_tier" to 0),
+            "day_two_nudge" to mapOf("step" to "planned"),
         )
         for ((event, props) in events) {
             assertEquals(SendDecision.SEND, TelemetrySendPolicy.decide(event, props), event)
@@ -48,7 +49,7 @@ class AlertTelemetryPolicyTest {
     fun `the notifications feature and the send policy agree on the event names`() {
         assertEquals(
             com.nuvio.app.features.notifications.AlertTelemetry.sentEvents,
-            TelemetrySendPolicy.explicitSendEvents - "first_run_step",
+            TelemetrySendPolicy.explicitSendEvents - "first_run_step" - "assistant_connected", // assistant_connected: AssistantConnectedTelemetryTest
         )
         assertEquals(com.nuvio.app.features.notifications.AlertTelemetry.counterEvents, TelemetrySendPolicy.alertCounterEvents)
     }

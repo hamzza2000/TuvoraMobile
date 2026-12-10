@@ -2,6 +2,11 @@
 // CalendarMonthView.kt, rebuilt for touch in Compose Multiplatform with Tuvora's components and tokens.
 package com.nuvio.app.features.calendar.internal
 
+import com.nuvio.app.core.ui.nuvioPlatformExtraTopPadding
+import com.nuvio.app.navigation.nativeNavigationBarVisible
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -143,11 +149,17 @@ internal class CalendarScreenController(
 
 internal class CalendarScreenContentImpl(private val repository: () -> CalendarRepository) : CalendarScreenContent {
     @Composable
-    override fun Render(onBack: () -> Unit, onOpenTitle: (MetaPreview) -> Unit, onWatchGame: (String) -> Unit, modifier: Modifier) {
+    override fun Render(
+        onBack: () -> Unit,
+        onOpenTitle: (MetaPreview) -> Unit,
+        onWatchGame: (String) -> Unit,
+        modifier: Modifier,
+        onOpenEpisodeSchedule: (() -> Unit)?,
+    ) {
         val repo = remember { repository() }
         val scope = rememberCoroutineScope()
         val controller = remember(repo, scope) { CalendarScreenController(repo, scope) }
-        CalendarScreen(controller, repo, onBack, onOpenTitle, onWatchGame, modifier)
+        CalendarScreen(controller, repo, onBack, onOpenTitle, onWatchGame, modifier, onOpenEpisodeSchedule)
     }
 }
 
@@ -159,6 +171,7 @@ internal fun CalendarScreen(
     onOpenTitle: (MetaPreview) -> Unit,
     onWatchGame: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenEpisodeSchedule: (() -> Unit)? = null,
 ) {
     val state by repository.state.collectAsStateWithLifecycle()
     var nowMs by remember { mutableLongStateOf(calendarNowMs()) }
@@ -192,7 +205,15 @@ internal fun CalendarScreen(
     var showSettings by remember { mutableStateOf(false) }
     val tokens = MaterialTheme.nuvio
 
-    Column(modifier = modifier.fillMaxSize().background(tokens.colors.background)) {
+    // iPhone/iPad with SwiftUI navigation: the system bar owns the title and back button and NuvioScreenHeader drops
+    // its own top padding, so the page clears the status bar itself (as upstream's CalendarPage does). Without it the
+    // actions sat under the clock and Dynamic Island and the back button covered the filters (12-10 sim pass).
+    val nativeTop = if (nativeNavigationBarVisible()) {
+        tokens.spacing.screenTop + WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + nuvioPlatformExtraTopPadding
+    } else {
+        0.dp
+    }
+    Column(modifier = modifier.fillMaxSize().background(tokens.colors.background).padding(top = nativeTop)) {
         NuvioScreenHeader(title = stringResource(Res.string.calendar_title), onBack = onBack) {
             Chip(
                 label = stringResource(Res.string.calendar_view_list),
@@ -205,6 +226,16 @@ internal fun CalendarScreen(
                 selected = viewMode == CalendarViewMode.MONTH,
                 onClick = { controller.setViewMode(CalendarViewMode.MONTH) },
             )
+            // Upstream's episode calendar (month / agenda / wide) opens as its own page (ux-guide §8 OQ-18).
+            if (onOpenEpisodeSchedule != null) {
+                Spacer(Modifier.width(tokens.spacing.controlGap))
+                NuvioIconActionButton(
+                    icon = Icons.Rounded.ViewAgenda,
+                    contentDescription = stringResource(Res.string.calendar_open_episode_schedule),
+                    tint = tokens.colors.textPrimary,
+                    onClick = onOpenEpisodeSchedule,
+                )
+            }
         }
         val showSportsChip = state.games.isNotEmpty() || CalendarFilter.SPORTS !in state.settings.filters
         Row(

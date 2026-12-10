@@ -13,6 +13,8 @@ import com.nuvio.app.features.player.MpvExternalAudio
 import com.nuvio.app.features.player.MpvStartPosition
 import com.nuvio.app.features.player.clearKeyLavfOptions
 import com.nuvio.app.features.player.NuvioPlayerBridge
+import com.nuvio.app.features.player.MpvPlaybackFailurePolicy
+import com.nuvio.app.features.player.mpvEndFileFailure
 import com.nuvio.app.features.player.decodeHealthSignals
 import com.nuvio.app.features.player.decodeHealthStreamInfo
 import com.nuvio.app.features.livetv.StreamQualityBadges
@@ -740,8 +742,10 @@ class TvPlayerSession(
     fun retry() {
         if (closed) return
         if (_state.value.livePause.kind == LivePauseView.Kind.Failed) { livePause?.retry(); return }
-        // The player's own Retry re-opens the loaded URL; a spent link needs a fresh mint, which only the guide's Retry runs.
-        if (!TvSingleUseLinkPolicy.allowsPlayerRetry(singleUseLink)) return
+        // A replay of the loaded URL is barred for a spent link; a live Retry re-mints (F-6: the guard used to sit
+        // here for every case, so Retry on a failed Stalker channel did nothing).
+        val action = TvSingleUseLinkPolicy.retryAction(singleUseLink, isLive, canReresolveVod = vodReresolve != null)
+        if (action == TvSingleUseLinkPolicy.RetryAction.NONE) return
         vodRetryFailure = null
         if (vodDeadlineFailed) { vodDeadlineFailed = false; wantsToPlay = true }
         vodClock.reset(clock.elapsedNow().inWholeMilliseconds)
@@ -1325,7 +1329,7 @@ class TvPlayerSession(
                 reconnectTicksBaseline = snapshot.videoProgressTicks
                 val status = com.nuvio.app.core.analytics.LiveReconnectStatus(
                     attempt = openRetry.attempts,
-                    maxAttempts = com.nuvio.app.core.analytics.LivePlaybackRecoveryPolicy.MAX_ATTEMPTS_WITHOUT_PLAYBACK,
+                    maxAttempts = openRetry.maxAttempts,
                     reason = reason,
                 )
                 log.i { "live open failed (${reason.code}): retry ${openRetry.attempts} in ${retryIn} ms" }
@@ -1389,9 +1393,15 @@ class TvPlayerSession(
                 return true
             }
             log.w { "$lane failed with no engine left: ${LogRedaction.text(error)}" }
+            // Why the video failed, from libmpv's own end-file reason (closed vocabulary, never the engine text).
+            val mpvFailure = bridge?.mpvEndFileFailure()
+            mpvFailure?.let { failure ->
+                log.w { MpvPlaybackFailurePolicy.logLine(failure, com.nuvio.app.core.analytics.LiveReconnectReasonPolicy.httpStatusIn(error)) }
+            }
             _state.value = _state.value.copy(
                 errorMessage = TvPlaybackFailureText.viewerMessage(error, isLive),
-                failureHint = TvLiveStatusText.hintFor(error), isLoading = false, isPlaying = false,
+                failureHint = if (isLive) TvLiveStatusText.hintFor(error) else TvPlaybackFailureText.vodHint(error, mpvFailure),
+                isLoading = false, isPlaying = false,
             )
             return true
         }

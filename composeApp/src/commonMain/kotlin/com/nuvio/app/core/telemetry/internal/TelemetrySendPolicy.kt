@@ -26,10 +26,13 @@ internal object TelemetrySendPolicy {
     )
 
     /** Alert choices and outcomes: a handful per person, never an error, never a trail. Declared before its use below. */
-    private val alertSendEvents = setOf("alert_setting_changed", "alert_permission_result", "alert_aftermath")
+    private val alertSendEvents = setOf("alert_setting_changed", "alert_permission_result", "alert_aftermath", "day_two_nudge")
 
     /** One-time funnel events and the alert choices: sent on purpose (a handful per person), never an error, never a trail. */
-    val explicitSendEvents: Set<String> = setOf(FirstRunFunnel.EVENT) + alertSendEvents
+    /** A device stored a ChatGPT connection (`AssistantConnectedTelemetry.EVENT`): a handful per person, always sent. */
+    private const val ASSISTANT_CONNECTED = "assistant_connected"
+
+    val explicitSendEvents: Set<String> = setOf(FirstRunFunnel.EVENT, ASSISTANT_CONNECTED) + alertSendEvents
 
     /** Alert planning counters: folded into `session_health` (the property `n` says how many), never sent one by one. */
     val alertCounterEvents: Set<String> = setOf(

@@ -28,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.build.AppFeaturePolicy
+import com.nuvio.app.core.auth.GuestSignInPolicy
 import com.nuvio.app.core.ui.NuvioPrimaryButton
 import com.nuvio.app.core.ui.NuvioStatusModal
 import com.nuvio.app.core.ui.NuvioSurfaceCard
@@ -73,7 +74,7 @@ private fun AccountSettingsBody(
     var isDeletingAccount by remember { mutableStateOf(false) }
     var deleteErrorMessage by remember { mutableStateOf<String?>(null) }
     val deleteAccountFallbackMessage = stringResource(Res.string.auth_account_deletion_failed)
-    val canDeleteAccount = AppFeaturePolicy.accountDeletionEnabled && authState is AuthState.Authenticated
+    val canDeleteAccount = GuestSignInPolicy.accountOffersDelete(authState, AppFeaturePolicy.accountDeletionEnabled)
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         NuvioSurfaceCard {
@@ -121,17 +122,28 @@ private fun AccountSettingsBody(
             }
         }
 
-        if (authState is AuthState.Authenticated) {
+        // F-4: a guest (Continue Without Account) is offered Sign In too; Ask's "Sign in to Tuvora" lands here.
+        if (GuestSignInPolicy.accountOffersSignIn(authState)) {
+            NuvioPrimaryButton(
+                text = stringResource(Res.string.settings_account_sign_in),
+                onClick = { AuthRepository.requestSignIn() },
+            )
+        }
+
+        // UX446: a guest has nothing to sign out of or delete (GuestSignInPolicy).
+        if (GuestSignInPolicy.accountOffersSignOut(authState)) {
             NuvioPrimaryButton(
                 text = stringResource(Res.string.settings_account_sign_out),
                 onClick = { showSignOutConfirm = true },
             )
         }
 
-        if (authState is AuthState.Unauthenticated) {
-            NuvioPrimaryButton(
-                text = stringResource(Res.string.settings_account_sign_in),
-                onClick = { AuthRepository.requestSignIn() },
+        // Fork slot (registered by FeatureWiring): this account's signed-in devices, each with Sign out. The current
+        // device's row opens this page's own sign-out confirm.
+        if ((authState as? AuthState.Authenticated)?.isAnonymous == false) {
+            com.nuvio.app.core.contracts.SignedInDevicesSectionAccess.current()?.SignedInDevices(
+                isTablet = isTablet,
+                onSignOutThisDevice = { showSignOutConfirm = true },
             )
         }
 

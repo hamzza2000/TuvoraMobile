@@ -204,7 +204,7 @@ struct MainShell: View {
         // DR-30: no `.ignoresSafeArea()` on the shell. The background and the drawer's dim bleed on their
         // own; content, the rail and the toast stay inside Apple's 60/80 pt safe area.
         .onChange(of: contentFocus.railRequests) { _, _ in openRail() }
-        .overlay(alignment: .bottom) { toast(colors) }
+        .overlay(alignment: .bottom) { PlaybackToast().environmentObject(playback) } // the overlay sits outside the shell's own .environmentObject
         // Sports alerts: top-right, outside the focus system (text only, no hit testing). The window-level hold
         // recognizer is armed only while a banner exists, and acts only while one is on screen (shell or player).
         .overlay(alignment: .topTrailing) {
@@ -271,6 +271,12 @@ struct MainShell: View {
             destination = .iptv
         }
         .onReceive(DeepLinkCenter.shared.$partyCode) { code in if code != nil { destination = .settings } }
+        .onReceive(DeepLinkCenter.shared.$openSignIn) { open in
+            guard open else { return }
+            DeepLinkCenter.shared.openSignIn = false
+            contentFocus.expectContentFocus()
+            destination = .settings
+        }
         // Watch party news (joins, leaves, the party ending, what someone did to playback) as the shell's toast.
         .task { for await text in TvParty.shared.messages { playback.notify(text) } }
         .onReceive(DeepLinkCenter.shared.$pendingLive) { link in
@@ -330,19 +336,6 @@ struct MainShell: View {
         }
     }
 
-    @ViewBuilder
-    private func toast(_ colors: NuvioPalette) -> some View {
-        if let message = playback.message {
-            Text(ui: message)
-                .font(NuvioType.bodyMedium)
-                .foregroundStyle(colors.textPrimary)
-                .padding(.horizontal, dp(20)).padding(.vertical, dp(10))
-                .background(colors.backgroundElevated, in: RoundedRectangle(cornerRadius: NuvioTokens.Radius.dialog))
-                .overlay(RoundedRectangle(cornerRadius: NuvioTokens.Radius.dialog).stroke(colors.border, lineWidth: NuvioTokens.Stroke.hairline))
-                .padding(.bottom, NuvioSafeArea.bottom(dp(32)))
-                .transition(.opacity)
-        }
-    }
 }
 
 private struct Sidebar: View {

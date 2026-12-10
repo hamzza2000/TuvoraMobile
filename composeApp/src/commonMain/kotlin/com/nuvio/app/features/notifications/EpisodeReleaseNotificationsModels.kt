@@ -124,6 +124,12 @@ internal data class EpisodeReleaseNotificationRequest(
     val quietHours: QuietHours = QuietHours(enabled = false),
     /** The one-per-absence reminder: a platform that runs code at fire time also skips it if another alert went out that day. */
     val isAwayReminder: Boolean = false,
+    /**
+     * The moment after which this is pointless (the day-2 notification's programme start, DR-57). Zero: none. A
+     * platform that runs code at fire time drops it after this moment, drops it in quiet hours instead of delaying
+     * it, and drops it on a day another alert already went out.
+     */
+    val expiresAtEpochMs: Long = 0L,
 )
 internal const val MinReasonableSavedAtEpochMs = 946684800000L
 
@@ -136,6 +142,9 @@ internal fun normalizeSeriesType(type: String): String = when (type.trim().lower
     "tv", "show", "series", "tvshow" -> "series"
     else -> type.trim().lowercase()
 }
+
+// Upstream (calendar core, sync 19): kept beside the fork's alert models it was defined with.
+internal fun isSeriesLibraryType(type: String): Boolean = normalizeSeriesType(type) == "series"
 
 internal fun releaseDateIso(rawValue: String?): String? {
     return parseEpisodeReleaseLocalDate(rawValue)

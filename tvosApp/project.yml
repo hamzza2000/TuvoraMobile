@@ -11,6 +11,8 @@ packages:
   # here floated to 3.90.0 on Apple TV, so the one shared TuvoraTelemetry.swift ran against two SDKs.
   # Exact, until both apps move together (the iPhone project is another lane's to bump).
   PostHog: { url: https://github.com/PostHog/posthog-ios.git, exactVersion: 3.63.1 }
+  # Crash + app-hang reports (TuvoraCrashReporting.swift); same SDK and version as the iPhone app.
+  Sentry: { url: https://github.com/getsentry/sentry-cocoa.git, exactVersion: 9.37.0 }
 configFiles:
   Debug: Configuration/TuvoraTV.xcconfig
   Release: Configuration/TuvoraTV.xcconfig
@@ -36,6 +38,8 @@ targets:
         buildPhase: resources
       # PostHog setup + event scrubbing, one file for both Apple apps.
       - ../iosApp/iosApp/TuvoraTelemetry.swift
+      # Sentry crash + app-hang reports, one file for both Apple apps.
+      - ../iosApp/iosApp/TuvoraCrashReporting.swift
       # B191: the observed-property shadow is shared with iOS (pure Swift, no Libmpv import).
       - ../iosApp/iosApp/Player/MPVPropertyShadow.swift
       # Playback telemetry, one set of files for both Apple apps: unclean-exit marker + lifecycle glue,
@@ -52,6 +56,8 @@ targets:
         product: MPVKit
       - package: PostHog
         product: PostHog
+      - package: Sentry
+        product: Sentry
       - target: TuvoraTopShelf
     info:
       path: TuvoraTV/Info.plist
@@ -98,6 +104,11 @@ targets:
         script: exec "$SRCROOT/../iosApp/Scripts/upload-posthog-symbols.sh"
         basedOnDependencyAnalysis: false
         inputFiles: ["${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}/Contents/Resources/DWARF/${EXECUTABLE_NAME}"]
+      # Release only: the same dSYMs to Sentry. Never fails a build (PostHog's upload is the gate).
+      - name: Upload dSYM to Sentry
+        script: exec "$SRCROOT/../iosApp/Scripts/upload-sentry-symbols.sh"
+        basedOnDependencyAnalysis: false
+        inputFiles: ["${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}/Contents/Resources/DWARF/${EXECUTABLE_NAME}"]
 
   # Siri Remote UI tests (XCUIRemote): focus/navigation regressions on the simulator.
   TuvoraTVUITests:
@@ -142,6 +153,7 @@ targets:
       # Same pure-logic tests as the iPhone target (the files under test are shared); they import the right module per OS.
       - ../iosApp/iosAppTests/UncleanExitMarkerTests.swift
       - ../iosApp/iosAppTests/AppleTelemetryHelpersTests.swift
+      - ../iosApp/iosAppTests/TuvoraCrashReportingTests.swift
     dependencies: [{ target: TuvoraTV }]
     settings:
       base:
