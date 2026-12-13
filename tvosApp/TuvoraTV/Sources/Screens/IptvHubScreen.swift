@@ -24,6 +24,12 @@ struct IptvHubScreen: View {
     /// F7: no direction pressed yet since the hub opened; until then the live guide's first channel claims focus (TvIptvEntryFocus).
     @State private var viewerMoved = false
 
+    /// B290: opens the add flow in Settings from this tab, recording the tab as where Menu returns to.
+    private func openAddPlaylist(setupCode: Bool) {
+        DeepLinkCenter.shared.addPlaylistFromHub = true
+        if setupCode { DeepLinkCenter.shared.openSetupCode = true } else { DeepLinkCenter.shared.openPlaylistForm = true }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let hub, hub.accountsLoaded, !hub.accounts.isEmpty {
@@ -57,9 +63,8 @@ struct IptvHubScreen: View {
                                         : "This playlist has no categories in this section. Try again, pick another section, or add a different playlist.",
                                       retry: { TvIptvBrowse.shared.retryEmpty() }, retryTakesFocus: true,
                                       takesFocus: TvIptvEntryFocus.shared.messageClaimsFocus(viewerMoved: viewerMoved),
-                                      actionTitle: "Add Playlist", actionId: "iptv.empty.addPlaylist") {
-                        DeepLinkCenter.shared.openSetupCode = true
-                    }
+                                      actionTitle: "Add playlist", actionId: "iptv.empty.addPlaylist",
+                                      action: { openAddPlaylist(setupCode: false) })
                 } else if hub.section == .live {
                     LiveGuideView(accountId: hub.selectedAccountId ?? hub.accounts[0].id,
                                   categories: hub.categories.map { ($0.id, $0.name) },
@@ -68,11 +73,14 @@ struct IptvHubScreen: View {
                     IptvShelves(hub: hub) { details = PreviewBox(preview: $0) }
                 }
             } else if let hub, hub.accountsLoaded {
+                // B290 / UX-3: two different doors. "Add playlist" opens the playlist form, "I have a setup code" the
+                // setup-code screen; both remember the hub as where Back returns to.
                 NuvioStateMessage(title: "No playlists yet",
                                   message: "Add an IPTV playlist in Settings, or at tuvora.co on your phone or computer.",
-                                  actionTitle: "I have a setup code", actionId: "iptv.empty.setupCode") {
-                    DeepLinkCenter.shared.openSetupCode = true
-                }
+                                  actionTitle: "Add playlist", actionId: "iptv.empty.addPlaylist",
+                                  action: { openAddPlaylist(setupCode: false) },
+                                  extraActionTitle: "I have a setup code", extraActionId: "iptv.empty.setupCode",
+                                  extraAction: { openAddPlaylist(setupCode: true) })
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -480,6 +488,12 @@ private struct LiveGuideView: View {
     /// A replay that did not open or never started (an M3U catch-up link that hung): Retry asks for it again.
     @State private var replayRetry: GuideSheetTarget?
     @State private var notice: String?
+    /// UX277: a replay is opening ("Opening replay…"). Rendered from tvosCore's BoundedLoad-backed state, never a local flag.
+    @State private var replayOpenUi: TvReplayOpenUi = .idle
+    /// UX275: what an empty past row means (loading / failed / nothing listed), per window, from tvosCore.
+    @State private var historyStrips: [String: GuideHistoryStripPolicy.Strip] = [:]
+    /// UX275: a row that is still loading says so only after 2 s (a fast read never flashes words).
+    @State private var loadingWordsShown = false
     /// F61: contentId -> learned quality badge text, live from tvosCore.
     @State private var qualityLabels: [String: String] = [:]
     @State private var hideAsk: (String, String)?
@@ -584,17 +598,27 @@ private struct LiveGuideView: View {
                 .focusSection()
             }
             .padding(.leading, NuvioTokens.Layout.gutter).padding(.trailing, dp(24))
-            .disabled(sheet != nil || hideAsk != nil || replayRetry != nil || listOptionsOpen)
+            .disabled(sheet != nil || hideAsk != nil || replayRetry != nil || replayOpenUi == .opening || listOptionsOpen)
             if let sheet {
                 GuideStartOverSheet(target: sheet,
                                     onStartOver: { self.sheet = nil; startReplay(sheet.channel, sheet.programme) },
                                     onWatchLive: { self.sheet = nil; select(sheet.channel) },
                                     onDismiss: { self.sheet = nil })
             }
-            if let replayRetry {
-                ReplayFailedDialog(reason: notice,
-                                   onRetry: { self.replayRetry = nil; startReplay(replayRetry.channel, replayRetry.programme) },
-                                   onCancel: { self.replayRetry = nil })
+            if replayRetry != nil || replayOpenUi == .opening {
+                // Retry turns the dialog into the pending state instead of closing it (UX277 / DR-65); Cancel and Menu
+                // abandon the attempt in both states.
+                ReplayFailedDialog(title: replayRetry?.programme.title,
+                                   reason: notice,
+                                   pending: replayOpenUi == .opening,
+                                   onRetry: {
+                                       if let target = replayRetry { startReplay(target.channel, target.programme, fromRetry: true) }
+                                   },
+                                   onCancel: {
+                                       TvCatchUp.shared.cancelOpens()
+                                       self.replayRetry = nil
+                                       self.notice = nil
+                                   })
             }
             if listOptionsOpen {
                 GuideListOptionsDialog(lineup: channels, guideCovered: guideCovered) {
@@ -669,10 +693,17 @@ private struct LiveGuideView: View {
                 windowStart = timeline.onClockTick(startMs: windowStart, previousNowMs: previous, nowMs: now)
             }
         }
+        .task { for await next in TvCatchUp.shared.openUi { replayOpenUi = next } }
+        .task(id: windowStart) {
+            loadingWordsShown = false
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if !Task.isCancelled { loadingWordsShown = true }
+        }
         .task {
             // Rows fill from the guide EPG loader (TvGuideEpg): one ask per (row, window), two at a time.
             TvGuideEpg.shared.resetSession()
             for await row in TvGuideEpg.shared.results {
+                historyStrips[Self.windowKey(row.contentId, row.windowStartMs)] = row.strip
                 programmes[Self.windowKey(row.contentId, row.windowStartMs)] = row.programmes
                 smokeLog("SMOKE guide row=%@ window=%lld programmes=%d", row.contentId, row.windowStartMs, row.programmes.count)
             }
@@ -734,6 +765,32 @@ private struct LiveGuideView: View {
     private var prefetchKey: String { "\(focusedChannel?.contentId ?? "-")|\(windowStart)|\(category)|\(guideQuery)|\(visible.count)|\(loading)" }
 
     static func windowKey(_ contentId: String, _ windowStart: Int64) -> String { "\(contentId)@\(windowStart)" }
+
+    /// UX275: what an empty past row means. A row with programmes is `.programmes`; an unanswered past row is `.loading`.
+    private func historyStrip(_ channel: LiveGuideChannel) -> GuideHistoryStripPolicy.Strip {
+        if !rowProgrammes(channel).isEmpty { return .programmes }
+        let travelling = !timeline.isAtLiveEdge(startMs: windowStart, nowMs: now)
+        return historyStrips[Self.windowKey(channel.contentId, windowStart)] ?? (travelling ? .loading : .noEpg)
+    }
+
+    /// The words on an empty past row (nil = nothing, as before): loading (after 2 s), failed (Select retries), nothing listed.
+    private func historyMessage(_ channel: LiveGuideChannel) -> String? {
+        switch historyStrip(channel) {
+        case .loading: return loadingWordsShown ? "Loading this channel\u{2019}s schedule\u{2026}" : nil
+        case .failed: return "Couldn\u{2019}t load this channel\u{2019}s schedule. Select to retry."
+        case .empty: return "Nothing listed for this time"
+        default: return nil
+        }
+    }
+
+    /// Select on a failed past row: asks again once (through the refusal cooldown), then re-reads the window. Never a timer.
+    private func retryHistory(_ channel: LiveGuideChannel) {
+        historyStrips[Self.windowKey(channel.contentId, windowStart)] = .loading
+        Task {
+            try? await TvCatchUp.shared.retryHistory(contentId: channel.contentId)
+            await loadWindow(channel, force: true)
+        }
+    }
 
     /// A row's programmes for the window on screen (nil until its ask has answered).
     private func rowProgrammes(_ channel: LiveGuideChannel) -> [XtreamProgram] {
@@ -990,9 +1047,31 @@ private struct LiveGuideView: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(timelineChannel != nil ? "OK play · ← → earlier / later · Menu back to channels"
-                                        : "OK preview · OK again fullscreen · → programmes · hold OK")
+            Text(remoteHint)
                 .font(NuvioType.labelSmall).foregroundStyle(colors.textTertiary).lineLimit(2)
+        }
+    }
+
+    /// UX271 / DR-63: the hint describes the focused thing and names only keys that act there. In a programme lane
+    /// a long press and Menu-for-options do nothing, so a programme never gets the channel hint; the cell's own OK
+    /// rule (TvGuideHintPolicy, shared with the intent the cell acts on) picks the line.
+    private var remoteHint: String {
+        guard timelineChannel != nil else {
+            return L("Select to preview · Select again for full screen · Right for programmes · Hold Select for options")
+        }
+        let hint: TvProgrammeHint
+        if let programme = focusedCell, let channel = focusedChannel ?? previewing {
+            hint = TvGuideHintPolicy.shared.programmeHint(programme: programme, channel: channel,
+                                                          nowMs: TvLiveGuide.shared.nowMs(), catchUpSupported: catchUpSupported)
+        } else {
+            hint = .browse   // the empty strip: only the arrows and Menu act
+        }
+        switch hint {
+        case .replay: return L("Select to replay · Left or right for earlier or later · Menu for channels")
+        case .liveChoice: return L("Select to watch live or start over · Left or right for earlier or later · Menu for channels")
+        case .live: return L("Select to watch live · Left or right for earlier or later · Menu for channels")
+        case .upcoming: return L("Select for options · Left or right for earlier or later · Menu for channels")
+        case .browse: return L("Left or right for earlier or later · Menu for channels")
         }
     }
 
@@ -1038,7 +1117,7 @@ private struct LiveGuideView: View {
                 VStack(spacing: dp(4)) { ForEach(0..<6, id: \.self) { _ in NuvioShimmer(cornerRadius: dp(8)).frame(height: Self.rowHeight) } }
             } else if channelsFailed && channels.isEmpty {
                 NuvioStateMessage(title: "Couldn't load channels",
-                                  message: "Your provider didn't answer in time.") {
+                                  message: "The provider didn\u{2019}t answer in time.") {
                     Task { loading = true; await reloadChannels(); loading = false }
                 }
             } else if category == "shows" {
@@ -1084,6 +1163,9 @@ private struct LiveGuideView: View {
                                             autoFocus: index == 0 && category == "all"
                                                 && TvIptvEntryFocus.shared.claimsFirstChannel(section: .live, hasChannels: true, viewerMoved: viewerMoved),
                                             cells: cells,
+                                            historyMessage: historyMessage(channel),
+                                            failedHistory: historyStrip(channel) == .failed,
+                                            onRetryHistory: { retryHistory(channel) },
                                             favorite: favorites.contains(channel.contentId),
                                             suggestedMark: category == "suggested",
                                             removed: pendingRemoval?.contentId == channel.contentId && !undoInFlight,
@@ -1156,7 +1238,7 @@ private struct LiveGuideView: View {
                                     // F1: copies of this channel folded into its row (HD/FHD, …) stay pickable here; other
                                     // playlists' copies are the automatic backups (TvSourceFailover).
                                     ForEach(channel.alternates, id: \.contentId) { copy in
-                                        Button(L("Play source") + " · " + copy.name) { select(copy) }
+                                        Button(L("Play copy") + " · " + copy.name) { select(copy) }
                                     }
                                     // NuvioTV MENU on a channel: hide it (personalization overlay, synced).
                                     Button("Hide channel") {
@@ -1211,6 +1293,7 @@ private struct LiveGuideView: View {
             travelling: travelling, historyShown: historyShown.contains(key)),
               start == windowStart else { return }
         if result.fromHistory { historyShown.insert(key) }
+        historyStrips[key] = result.strip
         if result.fromHistory || !result.programmes.isEmpty || !historyShown.contains(key) {
             programmes[key] = result.programmes
         }
@@ -1275,9 +1358,10 @@ private struct LiveGuideView: View {
 
     /// A replay plays full screen through the shared catch-up walk; each failed URL shape walks on,
     /// and a programme nothing plays comes back to the guide as NuvioTV's notice.
-    private func startReplay(_ channel: LiveGuideChannel, _ programme: XtreamProgram) {
+    private func startReplay(_ channel: LiveGuideChannel, _ programme: XtreamProgram, fromRetry: Bool = false) {
         notice = nil
-        replayRetry = nil
+        // A Retry keeps its dialog (it turns into the pending state); anything else starts clean.
+        if !fromRetry { replayRetry = nil }
         previewRequests.cancel()
         previewSession?.close(); previewSession = nil; previewing = nil
         smokeLog("SMOKE guide replay channel=%@ programme=%@", channel.name, programme.title)
@@ -1285,12 +1369,17 @@ private struct LiveGuideView: View {
         /// The replay ended without a session to show: its notice, and Retry when asking again could help.
         func end(_ step: TvReplayStep) {
             notice = step.notice
-            if step.canRetry { replayRetry = target }
+            replayRetry = step.canRetry ? target : nil
             smokeLog("SMOKE guide replay notice=%@ retry=%d", step.notice ?? "-", step.canRetry)
         }
         Task {
-            guard let pair = try? await TvCatchUp.shared.startReplay(channel: channel, programme: programme) else { return }
-            guard var current = pair.first.session else { end(pair.first); return }
+            guard let pair = try? await TvCatchUp.shared.startReplay(channel: channel, programme: programme, fromRetry: fromRetry) else { return }
+            guard var current = pair.first.session else {
+                // A cancelled or overtaken open publishes nothing (no notice, no retry): the dialog is already gone.
+                if pair.first.notice != nil || pair.first.canRetry { end(pair.first) }
+                return
+            }
+            replayRetry = nil
             playback.play(current)
             while let step = try? await pair.replay.supervise(session: current) {
                 if let next = step.session {
@@ -1548,6 +1637,11 @@ private struct GuideChannelRow: View {
     let channel: LiveGuideChannel
     var autoFocus = false
     let cells: [TvGuideCell]
+    /// UX275: the words on an empty past row (loading / failed / nothing listed); nil draws nothing.
+    var historyMessage: String? = nil
+    /// The past row failed to load: its strip is one Select-to-retry button.
+    var failedHistory: Bool = false
+    var onRetryHistory: () -> Void = {}
     let favorite: Bool
     /// The row is in the Suggested group: a pin mark says what Pin all will do with it.
     var suggestedMark: Bool = false
@@ -1647,6 +1741,18 @@ private struct GuideChannelRow: View {
                             .offset(x: x, y: dp(2))
                     }
                 }
+                if let historyMessage {
+                    if failedHistory {
+                        HistoryRetryButton(message: historyMessage, action: onRetryHistory)
+                            .frame(width: geo.size.width, height: geo.size.height - dp(4), alignment: .leading)
+                            .offset(y: dp(2))
+                    } else {
+                        Text(ui: historyMessage).font(NuvioType.labelMedium).foregroundStyle(colors.textSecondary).lineLimit(1)
+                            .padding(.horizontal, dp(10))
+                            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                            .allowsHitTesting(false)
+                    }
+                }
                 if let nowFraction {
                     Rectangle().fill(colors.error).frame(width: dp(2), height: geo.size.height)
                         .offset(x: geo.size.width * CGFloat(nowFraction))
@@ -1656,6 +1762,32 @@ private struct GuideChannelRow: View {
         }
         .padding(.leading, dp(8))
         .focusSection()
+    }
+}
+
+/// UX275: a failed past row's strip. Select asks again; the focus look matches a guide cell.
+private struct HistoryRetryButton: View {
+    let message: String
+    let action: () -> Void
+    @Environment(\.nuvio) private var colors
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: dp(4))
+        Button(action: action) {
+            HStack {
+                Text(ui: message).font(NuvioType.labelMedium).lineLimit(1)
+                    .foregroundStyle(focused ? colors.onPrimary : colors.textSecondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, dp(10))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(shape.fill(focused ? colors.primary : colors.backgroundElevated.opacity(0.4)))
+            .overlay(shape.stroke(focused ? colors.focusRing : .clear, lineWidth: dp(2)))
+        }
+        .buttonStyle(PlainNoChromeButtonStyle())
+        .focused($focused)
+        .reportsFocus(focused)
     }
 }
 
@@ -1795,25 +1927,39 @@ private struct HideGroupDialog: View {
     }
 }
 
-/// A replay that did not open: Retry (focused first) asks for the same programme again; Cancel / Menu
-/// returns to its cell in the guide. Same shape as HideGroupDialog.
+/// A replay that did not open: Retry (focused first) asks for the same programme again and the dialog turns into
+/// the pending state ("Opening replay…", a spinner and one Cancel button) instead of closing; a failure returns it to
+/// the failed state with the new reason. Cancel / Menu abandons the attempt in both states. Same shape as HideGroupDialog.
 private struct ReplayFailedDialog: View {
+    /// The programme's title, when known: "Couldn't open 'title'".
+    let title: String?
     /// The portal's own words from `TvReplayStep.notice` (session limit / nothing to play / link fault, or the
     /// hang text); nil falls back to the generic timeout line.
     let reason: String?
+    /// A replay is opening (from `TvCatchUp.openUi`): spinner and Cancel only.
+    let pending: Bool
     let onRetry: () -> Void
     let onCancel: () -> Void
+    @Environment(\.nuvio) private var colors
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.6).ignoresSafeArea()
-            NuvioDialog(title: "Couldn\u{2019}t open this replay",
-                        subtitle: reason ?? "The provider didn\u{2019}t start it in time. Try again, or go back to the guide.",
-                        width: dp(460)) {
-                SettingsDialogButton(title: "Retry", primary: true, fullWidth: true, initialFocus: true, action: onRetry)
-                SettingsDialogButton(title: "Cancel", fullWidth: true, action: onCancel)
+            if pending {
+                NuvioDialog(title: "Opening replay\u{2026}", width: dp(460)) {
+                    ProgressView().tint(colors.primary).frame(maxWidth: .infinity)
+                    SettingsDialogButton(title: "Cancel", fullWidth: true, initialFocus: true, action: onCancel)
+                }
+                .focusSection()
+            } else {
+                NuvioDialog(title: title.map { String(format: L("Couldn\u{2019}t open \u{2018}%@\u{2019}"), $0) } ?? "Couldn\u{2019}t open this replay",
+                            subtitle: reason ?? "The provider didn\u{2019}t answer in time.",
+                            width: dp(460)) {
+                    SettingsDialogButton(title: "Retry", primary: true, fullWidth: true, initialFocus: true, action: onRetry)
+                    SettingsDialogButton(title: "Cancel", fullWidth: true, action: onCancel)
+                }
+                .focusSection()
             }
-            .focusSection()
         }
         .onExitCommand(perform: onCancel)
     }
