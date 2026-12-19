@@ -72,6 +72,7 @@ actual fun PlatformPlayerSurface(
     modifier: Modifier,
     playWhenReady: Boolean,
     initialPositionMs: Long?,
+    initialProgressFraction: Float?,
     initialPositionRequestKey: String?,
     // Accepted for signature parity; the iOS engine has no local-window start yet.
     @Suppress("UNUSED_PARAMETER") startAtLiveWindowStart: Boolean,
@@ -110,6 +111,7 @@ actual fun PlatformPlayerSurface(
         modifier = modifier,
         playWhenReady = playWhenReady,
         initialPositionMs = initialPositionMs,
+        initialProgressFraction = initialProgressFraction,
         initialPositionRequestKey = initialPositionRequestKey,
         resizeMode = resizeMode,
         videoZoom = videoZoom,
@@ -142,6 +144,7 @@ private fun PlatformPlayerSurfaceInner(
     modifier: Modifier,
     playWhenReady: Boolean,
     initialPositionMs: Long?,
+    initialProgressFraction: Float?,
     initialPositionRequestKey: String?,
     resizeMode: PlayerResizeMode,
     videoZoom: VideoZoom,
@@ -161,6 +164,7 @@ private fun PlatformPlayerSurfaceInner(
     val playerSettings by PlayerSettingsRepository.uiState.collectAsStateWithLifecycle()
     val latestPlayerSettings = rememberUpdatedState(playerSettings)
     val latestInitialPositionMs = rememberUpdatedState(initialPositionMs)
+    val latestInitialProgressFraction = rememberUpdatedState(initialProgressFraction)
     val latestInitialPositionRequestKey = rememberUpdatedState(initialPositionRequestKey)
     val latestOnInitialPositionHandled = rememberUpdatedState(onInitialPositionHandled)
     var subtitleText by remember(sourceUrl) { mutableStateOf("") }
@@ -484,7 +488,12 @@ private fun PlatformPlayerSurfaceInner(
             isCatchUp = isCatchUpPlayback,
         )?.let { plan -> bridge.setMpvProperties(LiveBufferPolicy.mpvProperties(plan)) }
         // The resume rides the load (mpv `start=`), not a post-load seek mpv can reject (B59b).
-        val startOption = MpvStartPosition.loadOption(latestInitialPositionMs.value, isLive)
+        // A percent-only resume loads as `start=N%`, as Android libmpv does (upstream 770e68caf).
+        val startOption = MpvStartPosition.resumeLoadOption(
+            initialPositionMs = latestInitialPositionMs.value,
+            initialProgressFraction = latestInitialProgressFraction.value,
+            isLiveStream = isLive,
+        )
         // A spent-after-first-open link (Stalker create_link) opens with reconnect=0; every other
         // source re-states the reconnect default, so nothing leaks from the previous load.
         bridge.applyStreamLavfOptions(

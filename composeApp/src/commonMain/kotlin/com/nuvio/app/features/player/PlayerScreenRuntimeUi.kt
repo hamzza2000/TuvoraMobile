@@ -1,5 +1,8 @@
 package com.nuvio.app.features.player
 
+import com.nuvio.app.features.player.skip.creditsStartSeconds
+import androidx.compose.runtime.setValue
+import com.nuvio.app.features.tracking.TrackingScrobbleCoordinator
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -37,7 +40,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.ui.NuvioStatusModal
 import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.core.ui.LocalFold
+import com.nuvio.app.features.p2p.P2pStreamingEngine
 import com.nuvio.app.features.p2p.P2pStreamingState
+import com.nuvio.app.features.p2p.TorrentStartWatch
 import com.nuvio.app.features.p2p.TorrentErrorRecoveryPolicy
 import com.nuvio.app.features.party.PartyRepository
 import com.nuvio.app.features.p2p.formatP2pMegabytes
@@ -304,6 +309,20 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         }
         val resolvedAutoEngine = resolvedAutoEngineState.value
 
+        var trackersPrepared by remember { mutableStateOf(false) }
+        // Upstream (Simkl rewatch): trackers may ask a question before playback starts. The VOD start
+        // deadline below does not count that wait (it is the viewer's, not the source's).
+        LaunchedEffect(Unit) {
+            val media = currentTrackingMedia()
+            if (media.hasResolvableIdentity) {
+                TrackingScrobbleCoordinator.preparePlayback(
+                    media = media,
+                    progressPercent = ((initialProgressFraction ?: 0f) * 100f).toDouble(),
+                )
+            }
+            trackersPrepared = true
+        }
+
         // B214/B217: a VOD start that never shows a frame ends in Failed + Retry (the engine's own
         // watchdogs cannot cover a native open that never returns). The clock counts only active
         // time (not paused or backgrounded), restarts on a new source, Retry and "Start from
@@ -318,14 +337,14 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             while (true) {
                 delay(VodStartDeadlinePolicy.POLL_INTERVAL_MS)
                 val inForeground = startLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-                val elapsedMs = clock.tick(origin.elapsedNow().inWholeMilliseconds, suspended = !shouldPlay || !inForeground)
+                val elapsedMs = clock.tick(origin.elapsedNow().inWholeMilliseconds, suspended = !shouldPlay || !inForeground || !trackersPrepared)
                 when (
                     VodStartDeadlinePolicy.decide(
                         elapsedMs = elapsedMs,
                         started = resumePlaybackStarted,
                         isLive = isLiveStream,
                         isTorrent = activeTorrentInfoHash != null,
-                        suspended = !shouldPlay || !inForeground,
+                        suspended = !shouldPlay || !inForeground || !trackersPrepared,
                         hasError = errorMessage != null,
                         canFailover = playerSettingsUiState.autoSwitchPlaybackEngineOnError &&
                             !engineFailoverTriggered && !engineFailoverDisarmed,
@@ -347,7 +366,52 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             }
         }
 
-        if (playerSurfaceSourceUrl != null) {
+        // Fork: a torrent start always ends (VodStartDeadlinePolicy skips torrents, which legitimately take long).
+        // Each second the engine's sample (peers, bytes) goes to TorrentStartWatch: nobody sharing or no bytes for
+        // its window fails with Retry; bytes arriving keep it waiting. Time counts only while the viewer waits.
+        // Re-armed per torrent and per restart (the viewer's Retry bumps p2pRestartGeneration).
+        val torrentNoPeersMessage = stringResource(Res.string.torrent_error_no_peers)
+        val torrentStalledMessage = stringResource(Res.string.torrent_error_stalled)
+        LaunchedEffect(activeTorrentInfoHash, activeTorrentFileIdx, p2pRestartGeneration) {
+            if (activeTorrentInfoHash == null) return@LaunchedEffect
+            val watch = TorrentStartWatch()
+            val clock = StartDeadlineClock()
+            clock.reset(0L)
+            val origin = TimeSource.Monotonic.markNow()
+            while (true) {
+                delay(TorrentStartWatch.TICK_MS)
+                val inForeground = startLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                // A tracker question (Simkl rewatch) is the viewer's wait, not the swarm's: same as the VOD deadline.
+                val suspended = !shouldPlay || !inForeground || !trackersPrepared || errorMessage != null
+                val activeMs = clock.tick(origin.elapsedNow().inWholeMilliseconds, suspended)
+                val engineState = P2pStreamingEngine.state.value
+                val sample = TorrentStartWatch.Sample.of(engineState)
+                if (resumePlaybackStarted) {
+                    reportTorrentStart(TorrentStartWatch.OUTCOME_LOADED, activeMs, sample)
+                    return@LaunchedEffect
+                }
+                // An engine error is owned by the torrent error effect, which shows it with Retry.
+                if (engineState is P2pStreamingState.Error) return@LaunchedEffect
+                if (suspended) continue
+                val verdict = watch.onSample(activeMs, sample)
+                val outcome = TorrentStartWatch.outcomeOf(verdict) ?: continue
+                reportTorrentStart(outcome, activeMs, sample)
+                // Same terminal state as a torrent engine error: Retry reopens this torrent (restartTorrentStreamAt).
+                torrentRetryResume = sourceSwapStart()
+                P2pStreamingEngine.stopStream()
+                torrentErrorFailed = true
+                p2pResolvedSourceUrl = null
+                playerController = null
+                playerControllerSourceUrl = null
+                playbackSnapshot = PlayerPlaybackSnapshot()
+                initialLoadCompleted = true
+                errorMessage = if (verdict == TorrentStartWatch.Verdict.NO_PEERS) torrentNoPeersMessage else torrentStalledMessage
+                controlsVisible = !playerControlsLocked
+                return@LaunchedEffect
+            }
+        }
+
+        if (playerSurfaceSourceUrl != null && trackersPrepared) {
             // startOverGeneration: "Start from beginning" re-mounts the surface to reopen at 0:00.
             key(playbackKey, startOverGeneration) {
                 val active = remember { mutableStateOf(true) }
@@ -370,6 +434,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                     modifier = videoModifier,
                     playWhenReady = shouldPlay,
                     initialPositionMs = activeInitialPositionMs.takeIf { it > 0L },
+                    initialProgressFraction = activeInitialProgressFraction,
                     initialPositionRequestKey = initialPositionRequestKey,
                     resizeMode = if (partyPanelInset > 0.dp) PlayerResizeMode.Fit else resizeMode,
                     videoZoom = videoZoom,
@@ -470,6 +535,15 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                         if (isLiveStream && message != null) {
                             freezeReconnector.noteFailure(message)
                             liveReconnectStatus = freezeReconnector.status.value
+                        }
+                        val failureCategory = PlaybackFailureCategoryPolicy.categorize(message)
+                        // An IPTV format failure: the other engine first, the link refresh would end the chain (12-13).
+                        // iOS has one engine (it ignores the choice): never announce a switch there.
+                        if (message != null && !isIos &&
+                            PlaybackErrorRecoveryOrderPolicy.engineBeforeLinkRefresh(failureCategory, isIptvPlayback()) &&
+                            maybeFailoverPlaybackEngine(resolvedAutoEngine, singleUseLink, trigger = FallbackTrigger.fromFailureCategory(failureCategory))
+                        ) {
+                            return@PlatformPlayerSurface
                         }
                         if (message != null && tryRefreshExpiredLinkAfterError(message)) {
                             return@PlatformPlayerSurface
@@ -584,8 +658,11 @@ private val PlayerScreenRuntime.activeAddonLogo: String?
     }
 
 private fun PlayerScreenRuntime.currentInitialPositionRequestKey(): String? {
-    val positionMs = activeInitialPositionMs.takeIf { it > 0L } ?: return null
-    return "$activePlaybackIdentity:${activeVideoId.orEmpty()}:$positionMs"
+    val positionMs = activeInitialPositionMs.takeIf { it > 0L }
+    val start = positionMs?.toString()
+        ?: activeInitialProgressFraction?.takeIf { it > 0f }?.let { "f$it" }
+        ?: return null
+    return "$activePlaybackIdentity:${activeVideoId.orEmpty()}:$start"
 }
 
 @Composable
@@ -634,7 +711,7 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
             onRuntimeClick = { showRemainingTime = !showRemainingTime },
             releaseInfo = metaUiState.meta?.takeIf { it.id == parentMetaId }?.releaseInfo,
             badges = playerBadges,
-            hideDetails = activeSkipInterval != null && !skipIntervalDismissed,
+            hideDetails = activeSkipInterval != null,
             onInteraction = { controlsActivityTick += 1 },
             showPlaybackControls = controlsVisible,
             onLockToggle = {
@@ -696,7 +773,14 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
             chapters = chapters,
             onChaptersClick = if (chapters.isNotEmpty()) { { openChaptersPanel() } } else null,
             onOpenInExternalPlayer = args.onOpenInExternalPlayer
-                ?.takeIf { ExternalPlayerAvailability.canHandOffProvider(activeProviderAddonId) }
+                // An IPTV link this player already opened is spent: never hand it off (sync 21 review).
+                ?.takeIf {
+                    ExternalPlayerAvailability.canHandOffPlaying(
+                        providerAddonId = activeProviderAddonId,
+                        ownSourceContent = com.nuvio.app.core.contracts.OwnSourcePolicy.isOwnContentId(activeVideoId),
+                        ownSourceProvider = com.nuvio.app.core.contracts.OwnSourcePolicy.isOwnProviderId(activeProviderAddonId),
+                    )
+                }
                 // External players cannot be handed ClearKey keys.
                 ?.takeUnless { activeStream?.behaviorHints?.clearKeys != null }
                 ?.let { openExternal ->
@@ -727,6 +811,7 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
                             season = activeSeasonNumber,
                             episode = activeEpisodeNumber,
                             episodeTitle = activeEpisodeTitle,
+                            contentEndSeconds = contentEndIntervals.creditsStartSeconds(),
                         ),
                     )
                 }
@@ -1190,6 +1275,16 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
                 switchPlaybackEngine()
             },
             onDismiss = { showSwitchEngineConfirm = false },
+        )
+    }
+}
+
+/** `torrent_start`: closed fields only (outcome, duration, peer counts, whether any bytes came), never a host or hash. */
+private fun reportTorrentStart(outcome: String, durationMs: Long, sample: TorrentStartWatch.Sample) {
+    runCatching {
+        TelemetryAccess.current().emit(
+            TorrentStartWatch.EVENT,
+            TorrentStartWatch.reportProperties(outcome, durationMs, sample),
         )
     }
 }

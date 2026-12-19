@@ -104,6 +104,13 @@ class DeviceSourceEngine(
     private val onRefused: (kind: String, mode: String) -> Unit = { _, _ -> },
     // Connectivity signal for failure wording (null = unknown). Injected so the engine stays pure.
     private val isOnline: () -> Boolean? = { null },
+    /**
+     * Where [refresh] (and [select], which ends in it) runs its RPCs and storage commits. Production passes
+     * Dispatchers.IO: settings call refresh from a Compose `repeatOnLifecycle` on Main, and TV-J (Sentry ANR)
+     * had Main serialising the `device_*` RPC bodies there. Empty = the caller's context (tests, so virtual
+     * time still drives the per-call timeouts).
+     */
+    private val callContext: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = SynchronizedObject()
@@ -142,7 +149,8 @@ class DeviceSourceEngine(
         val disk = transform(mutable.value.disk)
         if (onlyIfChanged && disk == mutable.value.disk) return@synchronized
         store.write(json.encodeToString(disk))
-        update(mutable.value.copy(disk = disk))
+        // The whole blob is now on disk, including a guest list an earlier save could not write.
+        update(mutable.value.copy(disk = disk, message = mutable.value.message?.takeUnless { it == LOCAL_SAVE_FAILED }))
     }
 
     fun choice(profile: Int, source: String): Boolean {
@@ -260,16 +268,35 @@ class DeviceSourceEngine(
         }
     }
 
+    /**
+     * Records the guest's current source list. Called from a screen effect on every repository emission, so it must
+     * never throw (Sentry DESKTOP-5/6/7, B337: a failed protected-storage write took the whole app down). A save that
+     * fails keeps the list in memory - the next successful commit writes the whole blob, so nothing is lost - and
+     * says so in [DeviceSourceView.message] instead of reading as saved.
+     */
     fun localSources(profile: Int, sources: List<DeviceSourceDescriptor>) {
         if (!localOnly) return
-        commit(onlyIfChanged = true) { d ->
-            val registry = (d.localRegistry + d.sources.values.flatten()).distinctBy { it.kind to it.sourceRef }
-            val stable = sources.map { incoming ->
-                val saved = registry.firstOrNull { it.kind == incoming.kind && it.sourceRef == incoming.sourceRef }
-                incoming.copy(sourceId = saved?.sourceId ?: incoming.sourceId)
+        synchronized(lock) {
+            val disk = mutable.value.disk.let { d ->
+                val registry = (d.localRegistry + d.sources.values.flatten()).distinctBy { it.kind to it.sourceRef }
+                val stable = sources.map { incoming ->
+                    val saved = registry.firstOrNull { it.kind == incoming.kind && it.sourceRef == incoming.sourceRef }
+                    incoming.copy(sourceId = saved?.sourceId ?: incoming.sourceId)
+                }
+                d.copy(sources = d.sources + (profile to stable),
+                    localRegistry = (registry + stable).distinctBy { it.kind to it.sourceRef })
             }
-            d.copy(sources = d.sources + (profile to stable),
-                localRegistry = (registry + stable).distinctBy { it.kind to it.sourceRef })
+            val unsaved = mutable.value.message == LOCAL_SAVE_FAILED
+            // Unchanged and already on disk: no write (this runs on every emission). An earlier failed save is
+            // retried by the next emission, never by a timer.
+            if (disk == mutable.value.disk && !unsaved) return@synchronized
+            val persisted = try { store.write(json.encodeToString(disk)); true } catch (_: Exception) { false }
+            if (disk == mutable.value.disk && unsaved && !persisted) return@synchronized
+            update(mutable.value.copy(disk = disk, message = when {
+                !persisted -> LOCAL_SAVE_FAILED
+                unsaved -> null
+                else -> mutable.value.message
+            }))
         }
     }
     fun startLocal() {
@@ -278,7 +305,17 @@ class DeviceSourceEngine(
         publish { it.copy(mode = "local",message = null) }
     }
 
-    suspend fun select(label: String, existing: DeviceSetupSummary? = null, copy: Boolean = false, profile: Int) {
+    /**
+     * Runs a storage-committing call ([setChoice], [resolve], [startLocal], [localSources]) on [callContext]. Every
+     * commit writes the protected device-source store (keystore / keychain + a synchronous file write):
+     * TUVORA-ANDROID-TV-G / -19 caught both on Main when a dialog button ran them on the Compose scope.
+     */
+    suspend fun <T> offMain(block: DeviceSourceEngine.() -> T): T = kotlinx.coroutines.withContext(callContext) { block() }
+
+    suspend fun select(label: String, existing: DeviceSetupSummary? = null, copy: Boolean = false, profile: Int): Unit =
+        kotlinx.coroutines.withContext(callContext) { selectLocked(label, existing, copy, profile) }
+
+    private suspend fun selectLocked(label: String, existing: DeviceSetupSummary?, copy: Boolean, profile: Int) {
         require(label.trim().isNotEmpty())
         val binding = SavedDeviceBinding(if (existing != null && !copy) existing.id else uuid(), label.trim(), credential(),
             generation = existing?.takeUnless { copy }?.generation ?: 1,
@@ -303,7 +340,10 @@ class DeviceSourceEngine(
         }))
     }
 
-    suspend fun refresh(profile: Int, refreshSources: Boolean = true, forceDelta: Boolean = true) = network.withLock {
+    suspend fun refresh(profile: Int, refreshSources: Boolean = true, forceDelta: Boolean = true): Unit =
+        kotlinx.coroutines.withContext(callContext) { refreshLocked(profile, refreshSources, forceDelta) }
+
+    private suspend fun refreshLocked(profile: Int, refreshSources: Boolean, forceDelta: Boolean): Unit = network.withLock {
         rereadStorageIfFailed()
         if (localOnly) return@withLock
         val disk = state.value.disk
@@ -435,4 +475,9 @@ class DeviceSourceEngine(
     }
 
     private suspend inline fun <reified T> call(name: String, args: JsonObject): T = json.decodeFromJsonElement(rpc(name,args))
+
+    companion object {
+        /** Shown in "Sources on this device" when the guest source list could not be written to protected storage. */
+        const val LOCAL_SAVE_FAILED = "Couldn't save the sources on this device. They apply until Tuvora closes."
+    }
 }

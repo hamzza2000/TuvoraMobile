@@ -87,6 +87,9 @@ fun ProfileSelectionScreen(
     interactionEnabled: Boolean = true,
     activeProfileIndex: Int? = null,
     modifier: Modifier = Modifier,
+    startupUnlockProfileIndex: Int? = null,
+    /** The startup PIN prompt (opened by [startupUnlockProfileIndex]) was dismissed without unlocking. */
+    onStartupUnlockDismissed: () -> Unit = {},
 ) {
     val profileState by ProfileRepository.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -98,6 +101,12 @@ fun ProfileSelectionScreen(
     // manage profiles." rather than opening (see ProfileEditGatePolicy).
     fun openManagement(action: () -> Unit) {
         editGate.request(profileState.profiles, sessionProfile = sessionProfile, action = action)
+    }
+
+    LaunchedEffect(startupUnlockProfileIndex) {
+        if (startupUnlockProfileIndex != null && interactionEnabled && !isEditMode) {
+            pinDialogProfile = profileState.profiles.find { it.profileIndex == startupUnlockProfileIndex && it.pinEnabled }
+        }
     }
 
     val titleAlpha = remember { Animatable(0f) }
@@ -373,7 +382,10 @@ fun ProfileSelectionScreen(
                     onProfileSelected(profile)
                 }
             },
-            onDismiss = { pinDialogProfile = null },
+            onDismiss = {
+                pinDialogProfile = null
+                if (profile.profileIndex == startupUnlockProfileIndex) onStartupUnlockDismissed()
+            },
         )
     }
 }

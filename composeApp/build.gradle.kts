@@ -221,7 +221,6 @@ abstract class GenerateRuntimeConfigsTask : DefaultTask() {
                 |
                 |object ImdbEpisodeRatingsConfig {
                 |    const val IMDB_RATINGS_API_BASE_URL = "${props.getProperty("IMDB_RATINGS_API_BASE_URL", "")}" 
-                |    const val IMDB_TAPFRAME_API_BASE_URL = "${props.getProperty("IMDB_TAPFRAME_API_BASE_URL", "")}" 
                 |}
                 """.trimMargin()
             )
@@ -585,6 +584,9 @@ kotlin {
             val testEntitlements = project.file("src/iosTest/resources/keychain-test.entitlements")
             iosTarget.binaries.withType<TestExecutable>().configureEach {
                 linkerOpts("-sectcreate", "__TEXT", "__entitlements", testEntitlements.absolutePath)
+                if (iosDistribution == "full") {
+                    linkerOpts("-framework", "Security", "-framework", "SystemConfiguration")
+                }
                 linkTaskProvider.configure { inputs.file(testEntitlements) }
             }
         }
@@ -658,7 +660,12 @@ kotlin {
                 implementation("androidx.media3:media3-database:${libs.versions.androidx.media3.get()}")
                 implementation("androidx.media3:media3-effect:${libs.versions.androidx.media3.get()}")
                 implementation("androidx.annotation:annotation-experimental:1.3.1")
-                implementation(libs.mpv.android.lib)
+                // libmpv: mpv-android-lib 0.2.2 with libavcodec rebuilt from the same FFmpeg commit plus one
+                // fix (hevc_mediacodec aborted on HEVC live TS with in-band parameter sets; Sentry TV-R).
+                // ARM only. Built by NuvioTV native/mpv-ffmpeg/build.sh; MpvLibraryPatchTest guards it.
+                implementation(files("libs/mpv-android-lib-0.2.2-tuvora1.aar"))
+                // Declared by the Maven module this replaces (appcompat/atomicfu are already newer here).
+                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
                 implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("lib-*.aar"))))
                 if (androidDistribution == "full") {
                     implementation(files("libs/quickjs-kt-android-1.0.5-nuvio.aar"))
@@ -702,6 +709,7 @@ kotlin {
             implementation(compose.materialIconsExtended)
             implementation(libs.compose.ui)
             implementation(libs.compose.components.resources)
+            implementation(libs.compottie.lite)
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.androidx.lifecycle.viewmodelCompose)
             implementation(libs.androidx.lifecycle.runtimeCompose)

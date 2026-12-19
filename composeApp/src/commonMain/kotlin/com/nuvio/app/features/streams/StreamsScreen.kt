@@ -322,11 +322,13 @@ fun StreamsScreen(
         }
 
 
+        val externalPlayerAvailable = remember(playerSettings.externalPlayerId) {
+            resolveAvailableExternalPlayerId(playerSettings.externalPlayerId)
+        } != null
         StreamActionsSheet(
             stream = streamActionsTarget,
-            externalPlayerAvailable = resolveAvailableExternalPlayerId(playerSettings.externalPlayerId) != null,
-            externalPlayerEnabled = playerSettings.externalPlayerEnabled &&
-                resolveAvailableExternalPlayerId(playerSettings.externalPlayerId) != null,
+            externalPlayerAvailable = externalPlayerAvailable,
+            externalPlayerEnabled = playerSettings.externalPlayerEnabled && externalPlayerAvailable,
             onDismiss = { streamActionsTarget = null },
             onCopyLink = { stream ->
                 val directUrl = stream.playableDirectUrl ?: stream.externalOpenUrl
@@ -1256,6 +1258,10 @@ private fun EmptyStateBlock(
                 title = stringResource(Res.string.playback_unavailable)
                 // UX189: a playlist item with no other source to choose; the list offers Retry.
                 message = stringResource(Res.string.streams_empty_playlist_item_failed)
+            }
+            StreamsEmptyCopy.PlaylistFailed -> {
+                title = stringResource(Res.string.streams_empty_playlist_failed_title)
+                message = stringResource(Res.string.streams_empty_playlist_failed_message)
             }
             StreamsEmptyCopy.NoStreamsFromAddons -> {
                 title = stringResource(Res.string.compose_player_no_streams_found)

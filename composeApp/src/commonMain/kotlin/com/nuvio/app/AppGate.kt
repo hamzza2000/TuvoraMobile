@@ -2,8 +2,6 @@ package com.nuvio.app
 
 import com.nuvio.app.features.auth.AccountSessionPrompts
 import com.nuvio.app.features.profiles.ProfileSwitchController
-import com.nuvio.app.features.settings.PreloadAppBrandWordmark
-import com.nuvio.app.features.settings.ThemeSettingsRepository
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.MutableTransitionState
@@ -20,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,6 +27,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.auth.AuthRepository
@@ -44,6 +44,9 @@ import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.features.auth.AuthScreen
 import com.nuvio.app.features.membership.MemberAccessRepository
 import com.nuvio.app.features.profiles.AvatarRepository
+import com.nuvio.app.features.profiles.RememberedStartup
+import com.nuvio.app.features.profiles.rememberedStartup
+import com.nuvio.app.features.profiles.startupUnlockProfileIndex as startupUnlockIndexFor
 import com.nuvio.app.features.profiles.NuvioProfile
 import com.nuvio.app.features.profiles.ProfileEditGate
 import com.nuvio.app.features.profiles.ProfileEditGatePolicy
@@ -52,6 +55,8 @@ import com.nuvio.app.features.profiles.ProfileEditScreen
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.profiles.ProfileSelectionScreen
 import com.nuvio.app.features.profiles.profileAvatarImageUrl
+import com.nuvio.app.features.settings.ThemeSettingsRepository
+import com.nuvio.app.features.settings.rememberPreloadedWordmark
 import com.nuvio.app.navigation.AppRoute
 
 private enum class AppGateScreen {
@@ -84,7 +89,7 @@ internal fun AppGate(
     nativeProfileSwitcherController: NativeProfileSwitcherController?,
     appGateController: AppGateController?,
 ) {
-    PreloadAppBrandWordmark()
+    rememberPreloadedWordmark(launchWordmarkIcon)
     if (bypassAppGate) {
         MainAppContent(
             initialTab = initialTab,
@@ -176,6 +181,9 @@ internal fun AppGate(
         )
     }
     val profileEditGateState by profileEditGate.state.collectAsStateWithLifecycle()
+    var startupUnlockProfileIndex by rememberSaveable { mutableStateOf<Int?>(null) }
+    // The viewer closed the startup PIN prompt: a later profile refresh must not reopen it (startupUnlockProfileIndex()).
+    var startupUnlockDismissed by rememberSaveable { mutableStateOf(false) }
     var autoSkipProfileSelection by rememberSaveable { mutableStateOf(false) }
     // The profile whose session is open while the picker shows: none at launch, the active one
     // when the picker was opened from inside the app (switch / manage profiles).
@@ -186,6 +194,16 @@ internal fun AppGate(
     var skipProfileSelectionEnterAnimation by remember { mutableStateOf(false) }
     var mainContentStarted by rememberSaveable { mutableStateOf(false) }
     var renderedContentReady by rememberSaveable { mutableStateOf(false) }
+    // Fork (DR-63): the Tuvora splash intro plays on a cold launch; content ends it (see below).
+    val introScope = rememberCoroutineScope()
+    var introPending by rememberSaveable {
+        mutableStateOf(
+            LaunchIntroPolicy.shouldPlayIntro(
+                ownsAppRuntime = ownsAppRuntime,
+                animationScale = introScope.coroutineContext[MotionDurationScale]?.scaleFactor,
+            ),
+        )
+    }
     val externalMainContentReady = if (!renderMainContent && appGateController != null) {
         val ready by appGateController.mainContentReady.collectAsStateWithLifecycle()
         ready
@@ -280,27 +298,14 @@ internal fun AppGate(
         renderMainContent,
         gateScreen,
         externalMainContentReady,
+        introPending,
         onMainContentVisibleChanged,
     ) {
         if (!renderMainContent) {
             onMainContentVisibleChanged?.invoke(
-                gateScreen == AppGateScreen.Main.name && externalMainContentReady,
+                gateScreen == AppGateScreen.Main.name && externalMainContentReady && !introPending,
             )
         }
-    }
-
-    fun rememberedStartupProfile(profiles: List<NuvioProfile>): NuvioProfile? {
-        val currentProfileState = ProfileRepository.state.value
-        if (
-            !currentProfileState.rememberLastProfileEnabled ||
-            !currentProfileState.hasEverSelectedProfile
-        ) {
-            return null
-        }
-
-        return profiles
-            .find { it.profileIndex == ProfileRepository.activeProfileId }
-            ?.takeUnless { it.pinEnabled }
     }
 
     // Fork (769f08dcb, e0a356be2): every "pick a profile, then show Main" goes through the
@@ -366,18 +371,39 @@ internal fun AppGate(
         }
     }
 
+    fun handleRememberedStartup(profiles: List<NuvioProfile>, sync: Boolean): Boolean {
+        val state = ProfileRepository.state.value
+        when (val startup = rememberedStartup(
+            profiles, state.rememberLastProfileEnabled, state.hasEverSelectedProfile, ProfileRepository.activeProfileId,
+        )) {
+            RememberedStartup.None -> {
+                startupUnlockProfileIndex = null
+                return false
+            }
+            is RememberedStartup.Enter -> {
+                startupUnlockProfileIndex = null
+                // Fork: the remembered profile enters through ProfileSwitchController like every pick.
+                requestProfileSwitch(startup.profile, sync)
+            }
+            is RememberedStartup.Unlock -> {
+                startupUnlockProfileIndex = startupUnlockIndexFor(startup, startupUnlockDismissed)
+                autoSkipProfileSelection = true
+                gateScreen = AppGateScreen.ProfileSelection.name
+            }
+        }
+        return true
+    }
+
     fun enterProfileGate(profiles: List<NuvioProfile>, syncOnEnter: Boolean) {
         profileSelectionLoading = false
+        startupUnlockDismissed = false
         if (profiles.isEmpty()) {
             autoSkipProfileSelection = true
             gateScreen = AppGateScreen.ProfileSelection.name
             return
         }
 
-        rememberedStartupProfile(profiles)?.let { profile ->
-            requestProfileSwitch(profile, sync = syncOnEnter)
-            return
-        }
+        if (handleRememberedStartup(profiles, syncOnEnter)) return
 
         autoSkipProfileSelection = true
         if (profiles.size == 1) {
@@ -456,10 +482,7 @@ internal fun AppGate(
             autoSkipProfileSelection &&
             gateScreen == AppGateScreen.ProfileSelection.name
         ) {
-            rememberedStartupProfile(profileState.profiles)?.let { profile ->
-                requestProfileSwitch(profile, sync = authState is AuthState.Authenticated)
-                return@LaunchedEffect
-            }
+            if (handleRememberedStartup(profileState.profiles, sync = authState is AuthState.Authenticated)) return@LaunchedEffect
 
             if (profileState.profiles.size != 1) return@LaunchedEffect
 
@@ -471,7 +494,20 @@ internal fun AppGate(
     }
 
     val mainContentReady = if (renderMainContent) renderedContentReady else externalMainContentReady
-    val launchScreenVisible = when (gateScreen) {
+    // Fork (DR-63, owner decision): the intro never delays content. The moment Home, the profile
+    // picker or sign-in can be shown, release every introPending hold (launch screen, picker,
+    // sign-in, onMainContentVisibleChanged) together, on whatever frame the splash is on.
+    val launchContentReady = gateScreen == AppGateScreen.Auth.name || when (gateScreen) {
+        AppGateScreen.Main.name -> mainContentReady && !profileSelectionLoading
+        AppGateScreen.ProfileSelection.name -> !profileSelectionLoading
+        else -> false
+    }
+    if (introPending &&
+        LaunchIntroPolicy.phase(0, launchContentReady, reduceMotion = false) == LaunchPhase.Dismiss
+    ) {
+        SideEffect { introPending = false }
+    }
+    val launchScreenVisible = introPending || when (gateScreen) {
         // Fork: ProfileSwitching (ProfileSwitchController running) shows the same loading launch screen.
         AppGateScreen.Loading.name, AppGateScreen.ProfileSelection.name, AppGateScreen.ProfileSwitching.name -> true
         AppGateScreen.Main.name -> profileSelectionLoading || !mainContentReady
@@ -484,7 +520,7 @@ internal fun AppGate(
     var launchScreenShowsProfiles by remember { mutableStateOf(false) }
     if (launchScreenVisible) {
         launchScreenShowsProfiles =
-            gateScreen == AppGateScreen.ProfileSelection.name && !profileSelectionLoading
+            !introPending && gateScreen == AppGateScreen.ProfileSelection.name && !profileSelectionLoading
     }
 
     LaunchedEffect(
@@ -506,9 +542,10 @@ internal fun AppGate(
         )
     }
 
+    val showAuth = gateScreen == AppGateScreen.Auth.name
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedContent(
-            targetState = gateScreen,
+            targetState = if (introPending && showAuth) AppGateScreen.Loading.name else gateScreen,
             label = "app_gate",
             transitionSpec = {
                 val enter = if (targetState == AppGateScreen.Main.name) {
@@ -611,7 +648,9 @@ internal fun AppGate(
             } else {
                 fadeIn(tween(400))
             },
-            exit = fadeOut(tween(400)),
+            exit = fadeOut(
+                tween(if (showAuth) NuvioTokens.Motion.fastMillis else NuvioTokens.Motion.slowMillis),
+            ),
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(NuvioTokens.Z.dialog),
@@ -620,11 +659,13 @@ internal fun AppGate(
                 profile = pendingProfileSwitch?.profile
                     ?: profileState.activeProfile
                     ?: profileState.profiles.firstOrNull(),
-                backdropVisible = gateScreen != AppGateScreen.Loading.name,
+                backdropVisible = !introPending && !showAuth && gateScreen != AppGateScreen.Loading.name,
                 showProfiles = launchScreenShowsProfiles,
                 // Fork: the switch already runs through ProfileSwitchController (requestProfileSwitch),
                 // which does upstream's preload as its first step, so there is nothing to finish here.
                 onLoadingShown = {},
+                playIntro = introPending,
+                onIntroFinished = { introPending = false },
                 modifier = Modifier.fillMaxSize(),
             ) {
                 val onBack: (() -> Unit)? = if (!autoSkipProfileSelection) {
@@ -650,6 +691,7 @@ internal fun AppGate(
                         ) {
                             profileSelectionLoading = true
                             skipProfileSelectionEnterAnimation = false
+                            startupUnlockProfileIndex = null
                             requestProfileSwitch(
                                 profile = profile,
                                 sync = authState is AuthState.Authenticated,
@@ -668,6 +710,11 @@ internal fun AppGate(
                         editingProfile = null
                         skipProfileSelectionEnterAnimation = false
                         gateScreen = AppGateScreen.ProfileEdit.name
+                    },
+                    startupUnlockProfileIndex = startupUnlockProfileIndex,
+                    onStartupUnlockDismissed = {
+                        startupUnlockDismissed = true
+                        startupUnlockProfileIndex = null
                     },
                     interactionEnabled = !profileSelectionLoading,
                     onBack = onBack,

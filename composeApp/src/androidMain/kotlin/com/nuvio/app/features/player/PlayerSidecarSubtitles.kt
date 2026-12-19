@@ -12,6 +12,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
@@ -40,8 +41,11 @@ internal class SidecarSubtitleController(
     private val getSubtitleDelayMs: () -> Int = { 0 },
     private val getAudioDelayUs: () -> Long = { 0L },
     private val presentCues: (List<Cue>) -> List<Cue> = { it },
+    private val fetchSubtitleText: suspend (url: String, headers: Map<String, String>) -> String =
+        { url, headers -> httpGetTextWithHeaders(url = url, headers = headers) },
 ) {
     private var sidecarSubtitleJob: Job? = null
+    private var libassSubtitleJob: Job? = null
     private var sidecarGenerationCounter = 0L
     private var activeSidecarGeneration = 0L
     var activeSidecarSubtitleKey: String? = null
@@ -77,6 +81,56 @@ internal class SidecarSubtitleController(
         return sidecarParserFactory.supportsFormat(format)
     }
 
+    fun canAttachAddonSubtitleViaLibass(url: String, useLibass: Boolean): Boolean {
+        if (!useLibass) return false
+        if (PlayerSubtitleUtils.mimeTypeFromUrl(url) != MimeTypes.TEXT_SSA) return false
+        return (getPlayer() as? ExoPlayer)?.getAssHandlerCompat() != null
+    }
+
+    fun startLibassAddonSubtitle(url: String, headers: Map<String, String> = emptyMap()): Boolean {
+        val assHandler = (getPlayer() as? ExoPlayer)?.getAssHandlerCompat() ?: return false
+        libassSubtitleJob?.cancel()
+        libassSubtitleJob = scope.launch(Dispatchers.Main.immediate) {
+            var fetchedBody: String? = null
+            try {
+                val rawBody = withContext(Dispatchers.IO) { fetchSubtitleText(url, headers) }
+                fetchedBody = rawBody
+                val bytes = rawBody.toByteArray(Charsets.UTF_8)
+                withContext(Dispatchers.Default) {
+                    synchronized(assHandler) {
+                        if (isActive) assHandler.setExternalTrack(bytes)
+                    }
+                }
+                Log.d(SIDECAR_TAG, "Libass addon subtitle ready bytes=${bytes.size} (buffer preserved)")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The message can carry the subtitle URL (host, path, token): never log it raw.
+                Log.w(
+                    SIDECAR_TAG,
+                    "Libass addon subtitle failed: ${e::class.simpleName}: ${LogRedaction.text(e.message)}; " +
+                        "falling back to the sidecar renderer",
+                )
+                // Still the chosen subtitle (a new pick cancels this job): show it through the sidecar
+                // instead of leaving the viewer with none. Reuse the body if libass only failed to load it.
+                val body = fetchedBody
+                startSidecarAddonSubtitle(
+                    url = url,
+                    headers = headers,
+                    useLibass = false,
+                    rawBodyLoader = body?.let { loaded -> { loaded } },
+                )
+            }
+        }
+        return true
+    }
+
+    fun stopLibassAddonSubtitle() {
+        libassSubtitleJob?.cancel()
+        libassSubtitleJob = null
+        (getPlayer() as? ExoPlayer)?.getAssHandlerCompat()?.clearExternalTrack()
+    }
+
     fun bindSubtitleView(subtitleView: SubtitleView?) {
         exoSubtitleViewRef = subtitleView?.let { WeakReference(it) }
         if (subtitleView == null && activeSidecarSubtitleKey != null) {
@@ -90,6 +144,7 @@ internal class SidecarSubtitleController(
     fun stopSidecarAddonSubtitle(clearView: Boolean = true) {
         sidecarSubtitleJob?.cancel()
         sidecarSubtitleJob = null
+        stopLibassAddonSubtitle()
         activeSidecarSubtitleKey = null
         subtitleMimeType = null
         activeSidecarGeneration = 0L
@@ -133,7 +188,7 @@ internal class SidecarSubtitleController(
         sidecarSubtitleJob = scope.launch(Dispatchers.Main.immediate) {
             try {
                 val rawBody = rawBodyLoader?.invoke() ?: withContext(Dispatchers.IO) {
-                    httpGetTextWithHeaders(url = url, headers = headers)
+                    fetchSubtitleText(url, headers)
                 }
                 if (!isCurrent()) return@launch
 
@@ -357,7 +412,7 @@ internal fun parseSidecarTimedCuesRobust(rawText: String, sourceUrl: String): Si
     for (mime in candidates) {
         val parsed = parseSidecarTimedCuesWithMime(cleaned, mime)
         if (parsed.isNotEmpty()) {
-            val fixed = PlayerSubtitleRtlFix.fixTimedCues(parsed, isBuiltInSubtitle = false)
+            val fixed = PlayerSubtitleRtlFix.fixTimedCues(parsed)
             val normalized = if (mime == MimeTypes.TEXT_VTT) normalizeTimedCuePositions(fixed) else fixed
             return SidecarParseResult(
                 normalized,
@@ -374,7 +429,7 @@ internal fun parseSidecarTimedCuesRobust(rawText: String, sourceUrl: String): Si
         parseSidecarTimedCuesLenient(cleaned, sourceUrl)
     }
     if (lenient.isNotEmpty()) {
-        val fixed = PlayerSubtitleRtlFix.fixTimedCues(lenient, isBuiltInSubtitle = false)
+        val fixed = PlayerSubtitleRtlFix.fixTimedCues(lenient)
         val normalized = if (sniffedMime == MimeTypes.TEXT_VTT) normalizeTimedCuePositions(fixed) else fixed
         return SidecarParseResult(
             normalized,
