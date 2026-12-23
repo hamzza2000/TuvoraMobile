@@ -5,6 +5,10 @@ import com.nuvio.app.core.telemetry.api.DiagEntry
 import com.nuvio.app.core.telemetry.api.PlaybackFailureContext
 import com.nuvio.app.core.telemetry.api.PlaybackFailureProps
 import com.nuvio.app.core.telemetry.api.TelemetryAccess
+import com.nuvio.app.core.telemetry.api.FailureReason
+import com.nuvio.app.core.telemetry.api.PlaybackEngine
+import com.nuvio.app.core.telemetry.api.PlaybackKind
+import com.nuvio.app.core.telemetry.api.PlaybackSignal
 
 /**
  * A playback failure as a flight-recorder entry, so a "won't play" report says WHY.
@@ -94,8 +98,18 @@ object PlaybackFailureCategoryPolicy {
     )
     private val notFoundWords = listOf("no such file", "not found")
 
+    /**
+     * One part of the format line `mpvCodecContextLine` adds under an mpv error ("vo gpu, hwdec mediacodec"). It
+     * describes what mpv was set up with, not what failed: it always names the hwdec, so reading it made every
+     * failure without an HTTP status a "decoder" one. mpv's own "video output initialization failed" is not one.
+     */
+    private val contextPart = Regex("""^(?:(?:vo|hwdec|decoder) \S.*|(?:video|audio) (?!output\b)\S.*)$""")
+
+    private fun withoutCodecContext(text: String): String =
+        text.lineSequence().filterNot { line -> line.split(", ").any { contextPart.matches(it.trim()) } }.joinToString("\n")
+
     fun categorize(message: String?): String {
-        val text = message.orEmpty()
+        val text = withoutCodecContext(message.orEmpty())
         if (text.isBlank()) return UNKNOWN
         httpStatus.find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { return "http_$it" }
         exoCode.find(text)?.groupValues?.get(1)?.let { return fromExoCodeName(it) }
@@ -136,6 +150,8 @@ class PlaybackFailureTrailRecorder(
     private val sink: (DiagEntry) -> Unit = { runCatching { TelemetryAccess.current().record(it) } },
     /** B275: the live Stalker source's categories ([PlaybackFailureContext]); read only for the LIVE surface. */
     private val liveFacts: () -> Map<String, String> = { PlaybackFailureContext.live() },
+    /** 12-19: the same failure as a `session_health` count (`fail:<kind>:<engine>:<reason>`), never an event. */
+    private val signal: (PlaybackSignal) -> Unit = { runCatching { TelemetryAccess.current().recordPlayback(it) } },
 ) {
     private var started = false
     private var lastReported: String? = null
@@ -169,6 +185,13 @@ class PlaybackFailureTrailRecorder(
         extras.putAll(response)
         extras["attempt_n"] = attempts
         if (surface == PlaybackFailureTrail.Surface.LIVE) extras.putAll(liveFacts())
+        signal(
+            PlaybackSignal.Failure(
+                kind = if (surface == PlaybackFailureTrail.Surface.LIVE) PlaybackKind.LIVE else PlaybackKind.VOD,
+                engine = PlaybackEngine.fromLabel(engine),
+                reason = FailureReason.fromCategory(category),
+            ),
+        )
         sink(
             PlaybackFailureTrail.entry(
                 nowMs = nowMs(),

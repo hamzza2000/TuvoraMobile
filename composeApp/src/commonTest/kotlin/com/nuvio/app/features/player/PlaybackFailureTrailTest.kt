@@ -181,4 +181,41 @@ class PlaybackFailureTrailTest {
             .onError("HTTP error 404", engine = "libmpv")
         assertTrue(out.single().fields.keys.none { it.startsWith("stalker_") || it == "stream_host" })
     }
+
+    // 12-22 (KRF8U736, NY4JXJB8): the format line under an mpv error always names the hwdec; it is not the cause.
+    @Test
+    fun `the codec context line under an mpv error is not read as a decoder failure`() {
+        val category = PlaybackFailureCategoryPolicy::categorize
+        assertEquals("open_failed", category("This source did not open.\n\nloading failed\nvo gpu, hwdec mediacodec"))
+        assertEquals("unknown", category("mkv, vo gpu, video H.264, 1920x1080, hwdec mediacodec-copy"))
+        assertEquals("unsupported", category("unrecognized file format\nvo gpu-next, hwdec mediacodec"))
+        assertEquals("decoder", category("Failed to initialize a decoder for codec 'hevc'.\nmkv, vo gpu, hwdec mediacodec"))
+        assertEquals("decoder", category("video output initialization failed"))
+        assertEquals("decoder", category("audio output initialization failed"))
+    }
+
+    // 12-19: each distinct failure is also counted into session_health (fail:<kind>:<engine>:<reason>), once per report.
+    @Test
+    fun `each distinct failure is counted once as a closed signal`() {
+        val signals = mutableListOf<com.nuvio.app.core.telemetry.api.PlaybackSignal>()
+        val r = PlaybackFailureTrailRecorder(PlaybackFailureTrail.Surface.LIVE, nowMs = { 1L }, sink = { }, signal = { signals += it })
+        r.onError("http://user:pass@portal.example.com/1.ts HTTP error 511", engine = "libmpv")
+        r.onError("http://user:pass@portal.example.com/1.ts HTTP error 511", engine = "libmpv") // polled again
+        r.onError("HTTP 403 [ERROR_CODE_IO_BAD_HTTP_STATUS]", engine = "exoplayer")
+        assertEquals(
+            listOf<com.nuvio.app.core.telemetry.api.PlaybackSignal>(
+                com.nuvio.app.core.telemetry.api.PlaybackSignal.Failure(
+                    com.nuvio.app.core.telemetry.api.PlaybackKind.LIVE,
+                    com.nuvio.app.core.telemetry.api.PlaybackEngine.LIBMPV,
+                    com.nuvio.app.core.telemetry.api.FailureReason.HTTP_511,
+                ),
+                com.nuvio.app.core.telemetry.api.PlaybackSignal.Failure(
+                    com.nuvio.app.core.telemetry.api.PlaybackKind.LIVE,
+                    com.nuvio.app.core.telemetry.api.PlaybackEngine.MEDIA3,
+                    com.nuvio.app.core.telemetry.api.FailureReason.HTTP_403,
+                ),
+            ),
+            signals,
+        )
+    }
 }

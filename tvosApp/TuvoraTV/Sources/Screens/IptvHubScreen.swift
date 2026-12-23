@@ -89,6 +89,9 @@ struct IptvHubScreen: View {
         .task {
             TvIptvBrowse.shared.open(section: hub?.section ?? .live)
             for await next in TvIptvBrowse.shared.state {
+                // A playlist arriving (or the last one going) replaces the whole screen, focused button included. With
+                // the sidebar's edge catcher armed, focus fell on it and the sidebar opened by itself.
+                if let hub, hub.accounts.isEmpty != next.accounts.isEmpty { ContentFocusActivity.shared.expectContentFocus() }
                 hub = next
                 // Only a change in what the hub SHOWS (loading, empty, error, loaded) can change what holds focus; a
                 // ping per emission would re-render the shell and restart its focus check for nothing.
@@ -500,7 +503,7 @@ private struct LiveGuideView: View {
     @State private var catchUpSupported = false
     @State private var pendingEdge: Int = 0
     /// F3: the content ids with stored listings; nil = this playlist has no stored guide ("Has guide" not offered).
-    @State private var guideCovered: Set<String>?
+    @State private var guideCovered: TvGuideCoverage?
     /// F32/F3: the Sort & filter dialog is open.
     @State private var listOptionsOpen = false
     /// Bumped on every overlay change, so the Sort & filter title and the filtered rows re-read the shared choice.
@@ -508,6 +511,8 @@ private struct LiveGuideView: View {
     @FocusState private var cellFocus: Int64?
     /// TUVORA-TVOS-4: `visible` is read many times per redraw; this computes it once per redraw and key.
     @State private var visibleMemo = RenderMemo<VisibleKey, [LiveGuideChannel]>()
+    /// Which page of channel rows is at the top of the screen; decides the rows that exist (`GuideRowWindow`).
+    @State private var rowPage = 0
 
     /// What the visible rows depend on, cheaply. A redraw always starts fresh (`body` invalidates the
     /// memo); the key only guards reads made inside an action after a state change.
@@ -517,7 +522,7 @@ private struct LiveGuideView: View {
         let covered: Int, pending: String?, undoInFlight: Bool, holdRemoved: Bool, now: Int64
     }
 
-    private static let categoryWidth = dp(220), labelWidth = dp(230), rowHeight = dp(44), previewHeight = dp(180)
+    private static let categoryWidth = dp(220), labelWidth = dp(230), rowHeight = dp(44), rowGap = dp(4), previewHeight = dp(180)
     private var timeline: TvGuideTimeline { TvGuideTimeline.shared }
     private var atLive: Bool { timeline.isAtLiveEdge(startMs: windowStart, nowMs: now) }
 
@@ -527,7 +532,7 @@ private struct LiveGuideView: View {
             category: category, query: guideQuery, prefsTick: listPrefsTick,
             channels: channels.count, groups: customGroups.count, favorites: favorites.count,
             favoriteOrder: favoriteOrder.count, recents: recents.count, suggested: suggested.count,
-            covered: guideCovered?.count ?? -1, pending: pendingRemoval?.contentId,
+            covered: guideCovered.map { Int($0.count) } ?? -1, pending: pendingRemoval?.contentId,
             undoInFlight: undoInFlight, holdRemoved: holdRemoved,
             now: favouriteRows ? now : 0)
         return visibleMemo.value(for: key) { computeVisible }
@@ -826,7 +831,7 @@ private struct LiveGuideView: View {
         favoriteOrder = TvLiveGuide.shared.favoriteChannels(accountId: nil)
         // All favorites also lists OTHER playlists' favourites; they are favourites too (★, and the
         // hold-OK menu offers Remove — it said "Add to Favorites" for them; device pass 2026-10-05).
-        favorites = Set(channels.map(\.contentId).filter { TvLiveGuide.shared.isFavorite(contentId: $0) })
+        favorites = Set(TvLiveGuide.shared.favoriteIds(channels: channels))
             .union(favoriteOrder.map(\.contentId))
         // P5: once Undo's favourite is back in the rows, the held row hands over to it. An add can land
         // in the library a moment after the call returns; dropping the held row before that emptied the
@@ -1171,14 +1176,22 @@ private struct LiveGuideView: View {
                 }
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: dp(4)) {
+                    VStack(spacing: Self.rowGap) {
                         if category == "suggested" {
                             SuggestedActionRow(title: "Pin all \(visible.count)", icon: "pin.fill", primary: true,
                                                onFocus: { focusedChannel = nil; suggestedActionFocused = true },
                                                onLeft: showCategories, action: pinAllSuggested)
                                 .accessibilityIdentifier("guide.suggested.pinAll")
                         }
-                        ForEach(Array(visible.enumerated()), id: \.element.contentId) { index, channel in
+                        // Only the rows near the screen exist; exact-height space stands in for the rest. With
+                        // VoiceOver on, one press took 4 s with 6,000 rows and never ended with 50,000. The space
+                        // sits outside the lazy list, which only estimates what is off screen (the list then jumped).
+                        let rows = GuideRowWindow.rows(page: rowPage, total: visible.count)
+                        if rows.lowerBound > 0 {
+                            Color.clear.frame(height: GuideRowWindow.space(rows.lowerBound, rowHeight: Self.rowHeight, gap: Self.rowGap))
+                        }
+                        LazyVStack(spacing: Self.rowGap) {
+                        ForEach(Array(zip(rows, visible[rows])), id: \.1.contentId) { index, channel in
                             let cells = timeline.cells(programmes: rowProgrammes(channel), channel: channel,
                                                        startMs: windowStart, nowMs: now, catchUpSupported: catchUpSupported)
                             GuideChannelRow(number: index + 1, channel: channel,
@@ -1219,7 +1232,6 @@ private struct LiveGuideView: View {
                                             onCellFocus: { focusedCell = $0 },
                                             onCell: { cell in act(cell, channel: channel) },
                                             onEdge: { direction in travel(direction, channel: channel) },
-                                            onLeaveTimeline: { leaveTimeline(refocus: channel) },
                                             onLeft: showCategories)
                                 // Hold OK (NuvioTV) = the tvOS context menu.
                                 .contextMenu {
@@ -1279,6 +1291,11 @@ private struct LiveGuideView: View {
                                     }
                                 }
                         }
+                        }
+                        .frame(height: GuideRowWindow.space(rows.count, rowHeight: Self.rowHeight, gap: Self.rowGap), alignment: .top)
+                        if rows.upperBound < visible.count {
+                            Color.clear.frame(height: GuideRowWindow.space(visible.count - rows.upperBound, rowHeight: Self.rowHeight, gap: Self.rowGap))
+                        }
                         if category == "suggested" {
                             SuggestedActionRow(title: "Stop suggesting", icon: nil, primary: false,
                                                onFocus: { focusedChannel = nil; suggestedActionFocused = true },
@@ -1287,6 +1304,9 @@ private struct LiveGuideView: View {
                         }
                     }
                     .padding(.vertical, dp(4))
+                    .onGeometryChange(for: Int.self) { list in
+                        GuideRowWindow.page(offset: list.bounds(of: .scrollView)?.minY ?? 0, rowHeight: Self.rowHeight, gap: Self.rowGap)
+                    } action: { rowPage = $0 }
                 }
                 .focused($channelsFocused)
                 .onChange(of: channelsFocused) { _, _ in syncEdgeOwnership() }
@@ -1342,7 +1362,7 @@ private struct LiveGuideView: View {
         }
     }
 
-    private func leaveTimeline(refocus channel: LiveGuideChannel? = nil) {
+    private func leaveTimeline() {
         timelineChannel = nil
         focusedCell = nil
         cellFocus = nil
@@ -1363,8 +1383,14 @@ private struct LiveGuideView: View {
             let cells = timeline.cells(programmes: rowProgrammes(channel), channel: channel,
                                        startMs: windowStart, nowMs: now, catchUpSupported: catchUpSupported)
             let actionable = cells.filter { $0.intent != .none }
+            guard timelineChannel == channel.contentId else { return }
             if let target = (direction < 0 ? actionable.last : actionable.first)?.programme {
                 cellFocus = target.startMs
+            } else {
+                // NuvioTV B114: nothing here can be chosen (no replay on this channel, or the future), so the row
+                // itself keeps the cursor. It used to stay on the invisible edge strip, where no button worked.
+                focusedCell = nil
+                cellFocus = GuideStripFocus.tag
             }
         }
         return true
@@ -1685,10 +1711,10 @@ private struct GuideChannelRow: View {
     let onCellFocus: (XtreamProgram) -> Void
     let onCell: (TvGuideCell) -> Void
     let onEdge: (Int) -> Bool
-    let onLeaveTimeline: () -> Void
     let onLeft: () -> Void
     @Environment(\.nuvio) private var colors
     @FocusState private var focused: Bool
+    @State private var leavingTimeline = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -1698,12 +1724,12 @@ private struct GuideChannelRow: View {
                 .reportsFocus(focused)
                 // F7: sidebar entry lands here, not on a header chip; only while the viewer has not moved (autoFocus).
                 .onAppear { if autoFocus { DispatchQueue.main.async { focused = true } } }
-                .disabled(interactive)
+                .disabled(interactive && !leavingTimeline)
                 .onMoveCommand { direction in
                     if direction == .right { onEnterTimeline() }
                     if direction == .left { onLeft() }
                 }
-                .onChange(of: focused) { _, isFocused in if isFocused { onFocus() } }
+                .onChange(of: focused) { _, isFocused in if isFocused { leavingTimeline = false; onFocus() } }
             strip
         }
         .frame(height: height)
@@ -1741,6 +1767,13 @@ private struct GuideChannelRow: View {
         .contentShape(Rectangle())
     }
 
+    /// Menu in the timeline: the channel's label takes focus first, and its `onFocus` then closes the timeline.
+    /// Closing first removed the focused cell with nothing to go to, and focus fell to the sidebar.
+    private func leaveToChannel() {
+        leavingTimeline = true
+        DispatchQueue.main.async { focused = true }
+    }
+
     private var strip: some View {
         let actionable = cells.filter { $0.intent != .none }
         let firstStart = actionable.first?.programme?.startMs
@@ -1760,10 +1793,13 @@ private struct GuideChannelRow: View {
                 // the row is open, even while the earlier window has no cells yet: if it vanished under focus,
                 // the engine would hand focus to the next row (seen on the simulator).
                 if interactive {
-                    GuideEdgeCatcher(focus: cellFocus, width: dp(10), height: geo.size.height - dp(4)) {
-                        if !onEdge(-1), let firstStart { cellFocus.wrappedValue = firstStart }
+                    GuideEdgeCatcher(focus: cellFocus, width: dp(6), height: geo.size.height - dp(4)) {
+                        if !onEdge(-1) { cellFocus.wrappedValue = firstStart ?? GuideStripFocus.tag }
                     }
-                    .offset(x: 0, y: dp(2))
+                    .onExitCommand(perform: leaveToChannel)
+                    // In the strip's leading padding: over a programme that starts at the edge it was not to the
+                    // left of anything, and Left went to the next row.
+                    .offset(x: -dp(8), y: dp(2))
                 }
                 ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
                     let x = geo.size.width * CGFloat(cell.from)
@@ -1776,7 +1812,7 @@ private struct GuideChannelRow: View {
                             if direction == .left, programme.startMs == firstStart { _ = onEdge(-1) }
                             if direction == .right, programme.startMs == lastStart { _ = onEdge(1) }
                         }
-                        .onExitCommand(perform: onLeaveTimeline)
+                        .onExitCommand(perform: leaveToChannel)
                         .onChange(of: cellFocus.wrappedValue) { _, v in if v == programme.startMs { onCellFocus(programme) } }
                         .offset(x: x, y: dp(2))
                     } else {
@@ -1784,9 +1820,21 @@ private struct GuideChannelRow: View {
                             .offset(x: x, y: dp(2))
                     }
                 }
+                if interactive, !failedHistory, actionable.isEmpty || cellFocus.wrappedValue == GuideStripFocus.tag {
+                    GuideStripFocus(focus: cellFocus, label: [channel.name, historyMessage].compactMap { $0 }.joined(separator: ", "),
+                                    width: geo.size.width - dp(2), height: geo.size.height - dp(4))
+                        .onMoveCommand { if $0 == .right { _ = onEdge(1) } }
+                        .onExitCommand(perform: leaveToChannel)
+                        // The window's programmes arrived after the cursor did.
+                        .onChange(of: lastStart) { _, last in
+                            if let last, cellFocus.wrappedValue == GuideStripFocus.tag { cellFocus.wrappedValue = last }
+                        }
+                        .offset(y: dp(2))
+                }
                 if let historyMessage {
                     if failedHistory {
                         HistoryRetryButton(message: historyMessage, action: onRetryHistory)
+                            .focused(cellFocus, equals: GuideStripFocus.tag)
                             .frame(width: geo.size.width, height: geo.size.height - dp(4), alignment: .leading)
                             .offset(y: dp(2))
                     } else {
@@ -1887,6 +1935,30 @@ private struct GuideEdgeCatcher: View {
                 if value == Self.tag { DispatchQueue.main.async { onReached() } }
             }
             .accessibilityHidden(true)
+    }
+}
+
+/// The open row itself as a focus target, for a window with nothing OK can act on: LEFT and RIGHT keep moving
+/// through time and Menu leaves the timeline.
+private struct GuideStripFocus: View {
+    static let tag: Int64 = Int64.min + 1
+    var focus: FocusState<Int64?>.Binding
+    let label: String
+    let width: CGFloat
+    let height: CGFloat
+    @Environment(\.nuvio) private var colors
+
+    var body: some View {
+        let focused = focus.wrappedValue == Self.tag
+        Button(action: {}) {
+            RoundedRectangle(cornerRadius: dp(4)).stroke(focused ? colors.focusRing : .clear, lineWidth: dp(2))
+                .frame(width: width, height: height).contentShape(Rectangle())
+        }
+        .buttonStyle(PlainNoChromeButtonStyle())
+        .focused(focus, equals: Self.tag)
+        .reportsFocus(focused)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("guide.timeline.strip")
     }
 }
 
